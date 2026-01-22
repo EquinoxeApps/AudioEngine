@@ -1,0 +1,13 @@
+# Flask Web Application
+flask>=2.3.0
+
+# Audio Processing
+numpy>=1.24.0
+scipy>=1.10.0
+soundfile>=0.12.0
+
+# Optional: FLAC metadata embedding
+mutagen>=1.46.0
+
+# Optional: GPU acceleration (uncomment for CUDA support)
+# cupy-cuda11x>=12.0.0

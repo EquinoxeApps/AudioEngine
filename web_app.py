@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""
+Baby Noise Generator - Flask Web Application
+A web interface for generating high-quality baby sleep noise
+"""
+
+import os
+import uuid
+import random
+import threading
+import time
+from datetime import datetime
+from flask import Flask, render_template, request, jsonify, send_file, Response
+from app import BabyNoiseEngineOptimized
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.urandom(24)
+
+# Directory for generated audio files
+OUTPUTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'outputs')
+os.makedirs(OUTPUTS_DIR, exist_ok=True)
+
+# Store for active tasks and their progress
+tasks = {}
+tasks_lock = threading.Lock()
+
+
+class GenerationTask:
+    """Represents a noise generation task"""
+    def __init__(self, task_id, noise_type, duration_minutes, seed):
+        self.task_id = task_id
+        self.noise_type = noise_type
+        self.duration_minutes = duration_minutes
+        self.seed = seed
+        self.progress = 0
+        self.status = 'pending'  # pending, generating, complete, error
+        self.filename = None
+        self.error_message = None
+        self.created_at = datetime.now()
+
+    def to_dict(self):
+        return {
+            'task_id': self.task_id,
+            'noise_type': self.noise_type,
+            'duration_minutes': self.duration_minutes,
+            'seed': self.seed,
+            'progress': self.progress,
+            'status': self.status,
+            'filename': self.filename,
+            'error_message': self.error_message
+        }
+
+
+def generate_noise_worker(task_id):
+    """Background worker for noise generation"""
+    with tasks_lock:
+        task = tasks.get(task_id)
+        if not task:
+            return
+        task.status = 'generating'
+
+    try:
+        # Create progress callback
+        def progress_callback(stage, percent):
+            with tasks_lock:
+                if task_id in tasks:
+                    tasks[task_id].progress = percent
+
+        # Generate unique filename
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        filename = f"baby_{task.noise_type}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
+        filepath = os.path.join(OUTPUTS_DIR, filename)
+
+        # Create engine and generate
+        duration_str = f"{task.duration_minutes} mins"
+        engine = BabyNoiseEngineOptimized(
+            noise_type=task.noise_type,
+            duration_str=duration_str,
+            sample_rate=48000,
+            bit_depth=24,
+            stereo_width=0.5,
+            seed=task.seed
+        )
+
+        # Change to outputs directory for generation
+        original_dir = os.getcwd()
+        os.chdir(OUTPUTS_DIR)
+
+        try:
+            engine.generate_and_save_optimized(filename, progress_callback)
+        finally:
+            os.chdir(original_dir)
+
+        # Update task on completion
+        with tasks_lock:
+            if task_id in tasks:
+                tasks[task_id].status = 'complete'
+                tasks[task_id].progress = 100
+                tasks[task_id].filename = filename
+
+    except Exception as e:
+        with tasks_lock:
+            if task_id in tasks:
+                tasks[task_id].status = 'error'
+                tasks[task_id].error_message = str(e)
+        print(f"Error generating noise: {e}")
+
+
+@app.route('/')
+def index():
+    """Main page"""
+    return render_template('index.html')
+
+
+@app.route('/generate', methods=['POST'])
+def start_generation():
+    """Start a new noise generation task"""
+    data = request.get_json()
+
+    # Validate input
+    noise_type = data.get('noise_type', 'white').lower()
+    if noise_type not in ['white', 'pink', 'brown']:
+        return jsonify({'error': 'Invalid noise type'}), 400
+
+    try:
+        duration_minutes = int(data.get('duration', 60))
+        if duration_minutes < 1 or duration_minutes > 720:
+            return jsonify({'error': 'Duration must be between 1 and 720 minutes'}), 400
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Invalid duration'}), 400
+
+    # Handle seed
+    seed = data.get('seed')
+    if seed is None or seed == '' or seed == 'random':
+        seed = random.randint(0, 2147483647)
+    else:
+        try:
+            seed = int(seed)
+        except (ValueError, TypeError):
+            return jsonify({'error': 'Invalid seed value'}), 400
+
+    # Create task
+    task_id = str(uuid.uuid4())
+    task = GenerationTask(task_id, noise_type, duration_minutes, seed)
+
+    with tasks_lock:
+        tasks[task_id] = task
+
+    # Start background thread
+    thread = threading.Thread(target=generate_noise_worker, args=(task_id,))
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({
+        'task_id': task_id,
+        'seed': seed,
+        'message': 'Generation started'
+    })
+
+
+@app.route('/progress/<task_id>')
+def get_progress(task_id):
+    """Get progress of a generation task"""
+    with tasks_lock:
+        task = tasks.get(task_id)
+        if not task:
+            return jsonify({'error': 'Task not found'}), 404
+        return jsonify(task.to_dict())
+
+
+@app.route('/progress-stream/<task_id>')
+def progress_stream(task_id):
+    """Server-Sent Events endpoint for real-time progress updates"""
+    def generate():
+        while True:
+            with tasks_lock:
+                task = tasks.get(task_id)
+                if not task:
+                    yield f"data: {jsonify({'error': 'Task not found'}).get_data(as_text=True)}\n\n"
+                    break
+
+                data = task.to_dict()
+
+            yield f"data: {jsonify(data).get_data(as_text=True)}\n\n"
+
+            if data['status'] in ['complete', 'error']:
+                break
+
+            time.sleep(0.5)  # Update every 500ms
+
+    return Response(
+        generate(),
+        mimetype='text/event-stream',
+        headers={
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no'
+        }
+    )
+
+
+@app.route('/download/<filename>')
+def download_file(filename):
+    """Download a generated audio file"""
+    # Security: only allow downloading from outputs directory
+    # and prevent path traversal
+    safe_filename = os.path.basename(filename)
+    filepath = os.path.join(OUTPUTS_DIR, safe_filename)
+
+    if not os.path.exists(filepath):
+        return jsonify({'error': 'File not found'}), 404
+
+    return send_file(
+        filepath,
+        mimetype='audio/flac',
+        as_attachment=True,
+        download_name=safe_filename
+    )
+
+
+@app.route('/cleanup', methods=['POST'])
+def cleanup_old_files():
+    """Clean up old generated files (admin endpoint)"""
+    # Remove files older than 1 hour
+    cutoff = time.time() - 3600
+    removed = 0
+
+    for filename in os.listdir(OUTPUTS_DIR):
+        filepath = os.path.join(OUTPUTS_DIR, filename)
+        if os.path.isfile(filepath) and os.path.getmtime(filepath) < cutoff:
+            try:
+                os.remove(filepath)
+                removed += 1
+            except OSError:
+                pass
+
+    # Also clean up old tasks
+    with tasks_lock:
+        old_tasks = [
+            tid for tid, task in tasks.items()
+            if (datetime.now() - task.created_at).total_seconds() > 3600
+        ]
+        for tid in old_tasks:
+            del tasks[tid]
+
+    return jsonify({'removed_files': removed, 'removed_tasks': len(old_tasks)})
+
+
+if __name__ == '__main__':
+    print("=" * 60)
+    print("Baby Noise Generator - Web Interface")
+    print("=" * 60)
+    print(f"Output directory: {OUTPUTS_DIR}")
+    print("Starting Flask server...")
+    print("Open http://127.0.0.1:5000 in your browser")
+    print("=" * 60)
+    app.run(debug=True, threaded=True, port=5000)

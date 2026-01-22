@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Baby Sleep Noise Generator</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        'sleep': {
+                            50: '#f0f4ff',
+                            100: '#e0e7ff',
+                            200: '#c7d2fe',
+                            300: '#a5b4fc',
+                            400: '#818cf8',
+                            500: '#6366f1',
+                            600: '#4f46e5',
+                            700: '#4338ca',
+                            800: '#3730a3',
+                            900: '#312e81',
+                            950: '#1e1b4b',
+                        }
+                    },
+                    animation: {
+                        'pulse-slow': 'pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+                        'float': 'float 6s ease-in-out infinite',
+                    },
+                    keyframes: {
+                        float: {
+                            '0%, 100%': { transform: 'translateY(0px)' },
+                            '50%': { transform: 'translateY(-10px)' },
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+
+        .gradient-bg {
+            background: linear-gradient(135deg, #1e1b4b 0%, #312e81 25%, #3730a3 50%, #4338ca 75%, #4f46e5 100%);
+        }
+
+        .glass-card {
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+
+        .noise-card {
+            transition: all 0.3s ease;
+        }
+
+        .noise-card:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+        }
+
+        .noise-card.selected {
+            border-color: #a5b4fc;
+            box-shadow: 0 0 0 3px rgba(165, 180, 252, 0.3);
+        }
+
+        .progress-bar {
+            transition: width 0.3s ease;
+        }
+
+        /* Stars animation */
+        .star {
+            position: absolute;
+            background: white;
+            border-radius: 50%;
+            animation: twinkle 2s infinite ease-in-out;
+        }
+
+        @keyframes twinkle {
+            0%, 100% { opacity: 0.3; }
+            50% { opacity: 1; }
+        }
+
+        /* Moon glow effect */
+        .moon-glow {
+            box-shadow: 0 0 60px 30px rgba(254, 243, 199, 0.3);
+        }
+
+        /* Custom range slider */
+        input[type="range"] {
+            -webkit-appearance: none;
+            background: transparent;
+        }
+
+        input[type="range"]::-webkit-slider-track {
+            height: 8px;
+            background: rgba(255, 255, 255, 0.2);
+            border-radius: 4px;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 20px;
+            height: 20px;
+            background: #a5b4fc;
+            border-radius: 50%;
+            cursor: pointer;
+            margin-top: -6px;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+        }
+
+        input[type="range"]::-moz-range-track {
+            height: 8px;
+            background: rgba(255, 255, 255, 0.2);
+            border-radius: 4px;
+        }
+
+        input[type="range"]::-moz-range-thumb {
+            width: 20px;
+            height: 20px;
+            background: #a5b4fc;
+            border-radius: 50%;
+            cursor: pointer;
+            border: none;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+        }
+    </style>
+</head>
+<body class="gradient-bg min-h-screen text-white overflow-x-hidden">
+    <!-- Decorative stars -->
+    <div class="fixed inset-0 pointer-events-none overflow-hidden">
+        <div class="star" style="width: 2px; height: 2px; top: 10%; left: 20%; animation-delay: 0s;"></div>
+        <div class="star" style="width: 3px; height: 3px; top: 15%; left: 80%; animation-delay: 0.5s;"></div>
+        <div class="star" style="width: 2px; height: 2px; top: 30%; left: 10%; animation-delay: 1s;"></div>
+        <div class="star" style="width: 4px; height: 4px; top: 25%; left: 60%; animation-delay: 1.5s;"></div>
+        <div class="star" style="width: 2px; height: 2px; top: 5%; left: 40%; animation-delay: 0.3s;"></div>
+        <div class="star" style="width: 3px; height: 3px; top: 20%; left: 90%; animation-delay: 0.8s;"></div>
+        <div class="star" style="width: 2px; height: 2px; top: 35%; left: 30%; animation-delay: 1.2s;"></div>
+        <div class="star" style="width: 2px; height: 2px; top: 8%; left: 70%; animation-delay: 0.6s;"></div>
+    </div>
+
+    <!-- Decorative moon -->
+    <div class="fixed top-8 right-8 w-16 h-16 md:w-24 md:h-24 rounded-full bg-gradient-to-br from-yellow-100 to-yellow-200 moon-glow opacity-80 animate-float pointer-events-none"></div>
+
+    <div class="container mx-auto px-4 py-8 md:py-12 relative z-10">
+        <!-- Header -->
+        <header class="text-center mb-10 md:mb-16">
+            <div class="inline-flex items-center justify-center w-20 h-20 md:w-24 md:h-24 rounded-full bg-sleep-800/50 mb-6 animate-pulse-slow">
+                <svg class="w-10 h-10 md:w-12 md:h-12 text-sleep-200" fill="currentColor" viewBox="0 0 24 24">
+                    <path d="M12 3a9 9 0 0 0-9 9 9 9 0 0 0 9 9 9 9 0 0 0 9-9 9 9 0 0 0-9-9zm0 16a7 7 0 0 1-7-7 7 7 0 0 1 7-7 7 7 0 0 1 7 7 7 7 0 0 1-7 7zm-1-11h2v5h-2zm0 6h2v2h-2z"/>
+                    <path d="M17.5 12c0 3.04-2.46 5.5-5.5 5.5S6.5 15.04 6.5 12 8.96 6.5 12 6.5s5.5 2.46 5.5 5.5z" fill="none"/>
+                </svg>
+            </div>
+            <h1 class="text-3xl md:text-5xl font-bold mb-3 bg-gradient-to-r from-sleep-200 to-white bg-clip-text text-transparent">
+                Baby Sleep Noise Generator
+            </h1>
+            <p class="text-sleep-200 text-lg md:text-xl max-w-2xl mx-auto">
+                Generate soothing, high-quality noise to help your little one drift off to dreamland
+            </p>
+        </header>
+
+        <!-- Main content -->
+        <main class="max-w-4xl mx-auto">
+            <!-- Generator Card -->
+            <div class="glass-card rounded-3xl p-6 md:p-10 shadow-2xl">
+
+                <!-- Noise Type Selection -->
+                <div class="mb-8">
+                    <label class="block text-sleep-200 text-sm font-medium mb-4">Select Noise Type</label>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <!-- White Noise -->
+                        <button type="button" onclick="selectNoiseType('white')"
+                                class="noise-card glass-card rounded-2xl p-5 text-left cursor-pointer border-2 border-transparent"
+                                id="noise-white" data-noise="white">
+                            <div class="flex items-center mb-3">
+                                <div class="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center mr-3">
+                                    <svg class="w-5 h-5 text-white" fill="currentColor" viewBox="0 0 24 24">
+                                        <circle cx="12" cy="12" r="8"/>
+                                    </svg>
+                                </div>
+                                <span class="font-semibold text-lg">White Noise</span>
+                            </div>
+                            <p class="text-sleep-200 text-sm">Equal intensity across all frequencies. Classic soothing sound.</p>
+                        </button>
+
+                        <!-- Pink Noise -->
+                        <button type="button" onclick="selectNoiseType('pink')"
+                                class="noise-card glass-card rounded-2xl p-5 text-left cursor-pointer border-2 border-transparent"
+                                id="noise-pink" data-noise="pink">
+                            <div class="flex items-center mb-3">
+                                <div class="w-10 h-10 rounded-full bg-pink-400/30 flex items-center justify-center mr-3">
+                                    <svg class="w-5 h-5 text-pink-300" fill="currentColor" viewBox="0 0 24 24">
+                                        <circle cx="12" cy="12" r="8"/>
+                                    </svg>
+                                </div>
+                                <span class="font-semibold text-lg">Pink Noise</span>
+                            </div>
+                            <p class="text-sleep-200 text-sm">Deeper, balanced sound. Great for deeper sleep.</p>
+                        </button>
+
+                        <!-- Brown Noise -->
+                        <button type="button" onclick="selectNoiseType('brown')"
+                                class="noise-card glass-card rounded-2xl p-5 text-left cursor-pointer border-2 border-transparent"
+                                id="noise-brown" data-noise="brown">
+                            <div class="flex items-center mb-3">
+                                <div class="w-10 h-10 rounded-full bg-amber-700/40 flex items-center justify-center mr-3">
+                                    <svg class="w-5 h-5 text-amber-400" fill="currentColor" viewBox="0 0 24 24">
+                                        <circle cx="12" cy="12" r="8"/>
+                                    </svg>
+                                </div>
+                                <span class="font-semibold text-lg">Brown Noise</span>
+                            </div>
+                            <p class="text-sleep-200 text-sm">Deep, rumbling bass. Like gentle thunder or ocean waves.</p>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Duration Slider -->
+                <div class="mb-8">
+                    <div class="flex justify-between items-center mb-3">
+                        <label class="text-sleep-200 text-sm font-medium">Duration</label>
+                        <span class="text-white font-semibold text-lg" id="duration-display">60 minutes</span>
+                    </div>
+                    <input type="range" id="duration-slider" min="1" max="720" value="60"
+                           class="w-full" oninput="updateDurationDisplay(this.value)">
+                    <div class="flex justify-between text-sleep-300 text-xs mt-2">
+                        <span>1 min</span>
+                        <span>1 hour</span>
+                        <span>6 hours</span>
+                        <span>12 hours</span>
+                    </div>
+                </div>
+
+                <!-- Quick Duration Buttons -->
+                <div class="flex flex-wrap gap-2 mb-8">
+                    <button onclick="setDuration(15)" class="px-4 py-2 rounded-full bg-sleep-800/50 hover:bg-sleep-700/50 text-sm font-medium transition-colors">15 min</button>
+                    <button onclick="setDuration(30)" class="px-4 py-2 rounded-full bg-sleep-800/50 hover:bg-sleep-700/50 text-sm font-medium transition-colors">30 min</button>
+                    <button onclick="setDuration(60)" class="px-4 py-2 rounded-full bg-sleep-800/50 hover:bg-sleep-700/50 text-sm font-medium transition-colors">1 hour</button>
+                    <button onclick="setDuration(120)" class="px-4 py-2 rounded-full bg-sleep-800/50 hover:bg-sleep-700/50 text-sm font-medium transition-colors">2 hours</button>
+                    <button onclick="setDuration(480)" class="px-4 py-2 rounded-full bg-sleep-800/50 hover:bg-sleep-700/50 text-sm font-medium transition-colors">8 hours</button>
+                </div>
+
+                <!-- Seed Control -->
+                <div class="mb-10">
+                    <label class="block text-sleep-200 text-sm font-medium mb-3">
+                        Seed (for reproducibility)
+                        <span class="text-sleep-400 font-normal ml-2">Optional</span>
+                    </label>
+                    <div class="flex gap-3">
+                        <input type="number" id="seed-input" placeholder="Enter seed or leave empty for random"
+                               class="flex-1 bg-sleep-900/50 border border-sleep-600/30 rounded-xl px-4 py-3 text-white placeholder-sleep-400 focus:outline-none focus:ring-2 focus:ring-sleep-400/50 focus:border-transparent">
+                        <button onclick="generateRandomSeed()"
+                                class="px-5 py-3 bg-sleep-700/50 hover:bg-sleep-600/50 rounded-xl font-medium transition-colors flex items-center gap-2">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+                            </svg>
+                            Random
+                        </button>
+                    </div>
+                    <p class="text-sleep-400 text-xs mt-2" id="seed-hint">
+                        Using the same seed will generate identical audio. Leave empty for a random unique file.
+                    </p>
+                </div>
+
+                <!-- Generate Button -->
+                <button onclick="startGeneration()" id="generate-btn"
+                        class="w-full py-4 px-8 bg-gradient-to-r from-sleep-500 to-sleep-400 hover:from-sleep-400 hover:to-sleep-300 rounded-2xl font-bold text-lg shadow-lg shadow-sleep-500/30 transition-all duration-300 transform hover:scale-[1.02] active:scale-[0.98] flex items-center justify-center gap-3">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/>
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                    </svg>
+                    Generate Sleep Noise
+                </button>
+            </div>
+
+            <!-- Progress Section (hidden initially) -->
+            <div id="progress-section" class="hidden mt-8">
+                <div class="glass-card rounded-3xl p-6 md:p-10 shadow-2xl">
+                    <div class="text-center mb-6">
+                        <div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-sleep-700/50 mb-4 animate-pulse">
+                            <svg class="w-8 h-8 text-sleep-200" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3"/>
+                            </svg>
+                        </div>
+                        <h3 class="text-xl font-semibold mb-2" id="progress-title">Generating your sleep noise...</h3>
+                        <p class="text-sleep-300" id="progress-subtitle">This may take a moment for longer durations</p>
+                    </div>
+
+                    <!-- Progress Bar -->
+                    <div class="mb-4">
+                        <div class="flex justify-between text-sm mb-2">
+                            <span class="text-sleep-300">Progress</span>
+                            <span class="text-white font-semibold" id="progress-percent">0%</span>
+                        </div>
+                        <div class="h-4 bg-sleep-900/50 rounded-full overflow-hidden">
+                            <div id="progress-bar" class="progress-bar h-full bg-gradient-to-r from-sleep-500 to-sleep-300 rounded-full" style="width: 0%"></div>
+                        </div>
+                    </div>
+
+                    <!-- Seed Display -->
+                    <div class="text-center text-sleep-300 text-sm">
+                        <span>Seed: </span>
+                        <span id="used-seed" class="font-mono text-white">-</span>
+                        <button onclick="copySeed()" class="ml-2 text-sleep-400 hover:text-white transition-colors" title="Copy seed">
+                            <svg class="w-4 h-4 inline" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Download Section (hidden initially) -->
+            <div id="download-section" class="hidden mt-8">
+                <div class="glass-card rounded-3xl p-6 md:p-10 shadow-2xl text-center">
+                    <div class="inline-flex items-center justify-center w-20 h-20 rounded-full bg-green-500/20 mb-6">
+                        <svg class="w-10 h-10 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                        </svg>
+                    </div>
+                    <h3 class="text-2xl font-bold mb-3">Your sleep noise is ready!</h3>
+                    <p class="text-sleep-300 mb-6" id="download-info">High-quality FLAC audio file</p>
+
+                    <a id="download-link" href="#"
+                       class="inline-flex items-center gap-3 py-4 px-8 bg-gradient-to-r from-green-600 to-green-500 hover:from-green-500 hover:to-green-400 rounded-2xl font-bold text-lg shadow-lg shadow-green-500/30 transition-all duration-300 transform hover:scale-[1.02] active:scale-[0.98]">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
+                        </svg>
+                        Download FLAC
+                    </a>
+
+                    <div class="mt-6 text-sleep-400 text-sm">
+                        <span>Seed used: </span>
+                        <span id="final-seed" class="font-mono text-white">-</span>
+                        <button onclick="copySeed()" class="ml-2 text-sleep-400 hover:text-white transition-colors" title="Copy seed">
+                            <svg class="w-4 h-4 inline" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+                            </svg>
+                        </button>
+                    </div>
+
+                    <button onclick="resetGenerator()" class="mt-6 text-sleep-300 hover:text-white transition-colors flex items-center gap-2 mx-auto">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
+                        </svg>
+                        Generate another
+                    </button>
+                </div>
+            </div>
+
+            <!-- Error Section (hidden initially) -->
+            <div id="error-section" class="hidden mt-8">
+                <div class="glass-card rounded-3xl p-6 md:p-10 shadow-2xl text-center border border-red-500/30">
+                    <div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-red-500/20 mb-4">
+                        <svg class="w-8 h-8 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
+                        </svg>
+                    </div>
+                    <h3 class="text-xl font-semibold mb-2 text-red-300">Generation Failed</h3>
+                    <p class="text-sleep-300 mb-6" id="error-message">An error occurred during generation.</p>
+                    <button onclick="resetGenerator()" class="px-6 py-3 bg-sleep-700/50 hover:bg-sleep-600/50 rounded-xl font-medium transition-colors">
+                        Try Again
+                    </button>
+                </div>
+            </div>
+        </main>
+
+        <!-- Footer -->
+        <footer class="text-center mt-16 text-sleep-400 text-sm">
+            <p>Generates broadcast-quality 48kHz/24-bit FLAC audio</p>
+            <p class="mt-2">Optimized for infant hearing with professional DSP processing</p>
+        </footer>
+    </div>
+
+    <script>
+        // State
+        let selectedNoiseType = 'pink';
+        let currentTaskId = null;
+        let currentSeed = null;
+        let eventSource = null;
+
+        // Initialize
+        document.addEventListener('DOMContentLoaded', function() {
+            selectNoiseType('pink');
+        });
+
+        // Noise type selection
+        function selectNoiseType(type) {
+            selectedNoiseType = type;
+
+            // Update UI
+            document.querySelectorAll('.noise-card').forEach(card => {
+                card.classList.remove('selected');
+            });
+            document.getElementById(`noise-${type}`).classList.add('selected');
+        }
+
+        // Duration controls
+        function updateDurationDisplay(value) {
+            const minutes = parseInt(value);
+            let display;
+
+            if (minutes < 60) {
+                display = `${minutes} minute${minutes !== 1 ? 's' : ''}`;
+            } else if (minutes < 120) {
+                const hours = Math.floor(minutes / 60);
+                const mins = minutes % 60;
+                if (mins === 0) {
+                    display = `${hours} hour`;
+                } else {
+                    display = `${hours} hour ${mins} min`;
+                }
+            } else {
+                const hours = Math.floor(minutes / 60);
+                const mins = minutes % 60;
+                if (mins === 0) {
+                    display = `${hours} hours`;
+                } else {
+                    display = `${hours} hours ${mins} min`;
+                }
+            }
+
+            document.getElementById('duration-display').textContent = display;
+        }
+
+        function setDuration(minutes) {
+            document.getElementById('duration-slider').value = minutes;
+            updateDurationDisplay(minutes);
+        }
+
+        // Seed controls
+        function generateRandomSeed() {
+            const seed = Math.floor(Math.random() * 2147483647);
+            document.getElementById('seed-input').value = seed;
+        }
+
+        function copySeed() {
+            if (currentSeed) {
+                navigator.clipboard.writeText(currentSeed.toString()).then(() => {
+                    // Brief visual feedback could be added here
+                });
+            }
+        }
+
+        // Generation
+        async function startGeneration() {
+            const noiseType = selectedNoiseType;
+            const duration = parseInt(document.getElementById('duration-slider').value);
+            const seedInput = document.getElementById('seed-input').value.trim();
+            const seed = seedInput === '' ? 'random' : parseInt(seedInput);
+
+            // Disable generate button
+            const btn = document.getElementById('generate-btn');
+            btn.disabled = true;
+            btn.classList.add('opacity-50', 'cursor-not-allowed');
+
+            // Hide other sections, show progress
+            document.getElementById('download-section').classList.add('hidden');
+            document.getElementById('error-section').classList.add('hidden');
+            document.getElementById('progress-section').classList.remove('hidden');
+
+            // Reset progress
+            document.getElementById('progress-bar').style.width = '0%';
+            document.getElementById('progress-percent').textContent = '0%';
+            document.getElementById('progress-title').textContent = 'Generating your sleep noise...';
+            document.getElementById('progress-subtitle').textContent = 'This may take a moment for longer durations';
+
+            try {
+                const response = await fetch('/generate', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        noise_type: noiseType,
+                        duration: duration,
+                        seed: seed
+                    })
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || 'Failed to start generation');
+                }
+
+                currentTaskId = data.task_id;
+                currentSeed = data.seed;
+
+                document.getElementById('used-seed').textContent = currentSeed;
+
+                // Start polling for progress using SSE
+                startProgressPolling(currentTaskId);
+
+            } catch (error) {
+                showError(error.message);
+                resetGenerateButton();
+            }
+        }
+
+        function startProgressPolling(taskId) {
+            // Close existing connection if any
+            if (eventSource) {
+                eventSource.close();
+            }
+
+            // Use SSE for real-time updates
+            eventSource = new EventSource(`/progress-stream/${taskId}`);
+
+            eventSource.onmessage = function(event) {
+                const data = JSON.parse(event.data);
+
+                if (data.error) {
+                    eventSource.close();
+                    showError(data.error);
+                    resetGenerateButton();
+                    return;
+                }
+
+                // Update progress
+                document.getElementById('progress-bar').style.width = `${data.progress}%`;
+                document.getElementById('progress-percent').textContent = `${data.progress}%`;
+
+                if (data.status === 'complete') {
+                    eventSource.close();
+                    showDownload(data.filename);
+                    resetGenerateButton();
+                } else if (data.status === 'error') {
+                    eventSource.close();
+                    showError(data.error_message || 'An error occurred during generation');
+                    resetGenerateButton();
+                }
+            };
+
+            eventSource.onerror = function() {
+                // Fall back to polling if SSE fails
+                eventSource.close();
+                fallbackPolling(taskId);
+            };
+        }
+
+        async function fallbackPolling(taskId) {
+            const pollInterval = setInterval(async () => {
+                try {
+                    const response = await fetch(`/progress/${taskId}`);
+                    const data = await response.json();
+
+                    if (data.error) {
+                        clearInterval(pollInterval);
+                        showError(data.error);
+                        resetGenerateButton();
+                        return;
+                    }
+
+                    // Update progress
+                    document.getElementById('progress-bar').style.width = `${data.progress}%`;
+                    document.getElementById('progress-percent').textContent = `${data.progress}%`;
+
+                    if (data.status === 'complete') {
+                        clearInterval(pollInterval);
+                        showDownload(data.filename);
+                        resetGenerateButton();
+                    } else if (data.status === 'error') {
+                        clearInterval(pollInterval);
+                        showError(data.error_message || 'An error occurred during generation');
+                        resetGenerateButton();
+                    }
+                } catch (error) {
+                    clearInterval(pollInterval);
+                    showError('Lost connection to server');
+                    resetGenerateButton();
+                }
+            }, 1000);
+        }
+
+        function showDownload(filename) {
+            document.getElementById('progress-section').classList.add('hidden');
+            document.getElementById('download-section').classList.remove('hidden');
+
+            const downloadLink = document.getElementById('download-link');
+            downloadLink.href = `/download/${filename}`;
+
+            document.getElementById('final-seed').textContent = currentSeed;
+
+            // Update download info
+            const duration = parseInt(document.getElementById('duration-slider').value);
+            document.getElementById('download-info').textContent =
+                `${selectedNoiseType.charAt(0).toUpperCase() + selectedNoiseType.slice(1)} noise - ${formatDuration(duration)} - High-quality FLAC`;
+        }
+
+        function showError(message) {
+            document.getElementById('progress-section').classList.add('hidden');
+            document.getElementById('error-section').classList.remove('hidden');
+            document.getElementById('error-message').textContent = message;
+        }
+
+        function resetGenerateButton() {
+            const btn = document.getElementById('generate-btn');
+            btn.disabled = false;
+            btn.classList.remove('opacity-50', 'cursor-not-allowed');
+        }
+
+        function resetGenerator() {
+            document.getElementById('progress-section').classList.add('hidden');
+            document.getElementById('download-section').classList.add('hidden');
+            document.getElementById('error-section').classList.add('hidden');
+            currentTaskId = null;
+
+            // Scroll to top
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+
+        function formatDuration(minutes) {
+            if (minutes < 60) {
+                return `${minutes} min`;
+            } else {
+                const hours = Math.floor(minutes / 60);
+                const mins = minutes % 60;
+                if (mins === 0) {
+                    return `${hours} hour${hours !== 1 ? 's' : ''}`;
+                }
+                return `${hours}h ${mins}m`;
+            }
+        }
+    </script>
+</body>
+</html>

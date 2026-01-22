@@ -222,8 +222,8 @@ class BabyNoiseEngineOptimized:
     # This balances memory usage with processing efficiency
     CHUNK_DURATION = 1.0  # seconds
     
-    def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24, 
-                 true_peak_limit=-2.0, target_lufs=-14.0, stereo_width=0.5):
+    def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
+                 true_peak_limit=-2.0, target_lufs=-14.0, stereo_width=0.5, seed=None):
         # Validate inputs
         self._validate_inputs(noise_type, sample_rate, bit_depth)
         
@@ -254,7 +254,10 @@ class BabyNoiseEngineOptimized:
         
         # Initialize random number generator with deterministic seed for reproducibility
         # Uses stable SHA-256 hash instead of Python's str.__hash__() which varies per process
-        self.base_seed = stable_seed(f"{noise_type}|{duration_str}|{sample_rate}|{bit_depth}")
+        if seed is not None:
+            self.base_seed = int(seed) & 0x7FFFFFFF
+        else:
+            self.base_seed = stable_seed(f"{noise_type}|{duration_str}|{sample_rate}|{bit_depth}")
         if GPU_AVAILABLE:
             self.rng = cp.random.default_rng(self.base_seed)
         else:
