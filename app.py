@@ -10,9 +10,23 @@ import soundfile as sf
 import scipy.signal as signal
 from scipy.signal import butter, filtfilt, sosfilt, sosfiltfilt, sosfilt_zi, lfilter_zi
 from scipy.ndimage import maximum_filter1d
-from collections import deque
 from dataclasses import dataclass
+import hashlib
 import warnings
+
+
+def stable_seed(s: str) -> int:
+    """Generate a stable seed from a string using SHA-256.
+
+    Unlike Python's str.__hash__(), this produces consistent results
+    across different Python sessions and machines (PYTHONHASHSEED independent).
+    """
+    return int.from_bytes(
+        hashlib.sha256(s.encode("utf-8")).digest()[:8],
+        "little"
+    ) & 0x7FFFFFFF
+
+
 warnings.filterwarnings('ignore')
 
 # Try to import CuPy for GPU acceleration
@@ -46,8 +60,7 @@ class LimiterConfig:
     attack_ms: float = 0.5  # Fast attack
     release_ms: float = 50.0  # Smooth release
     knee_db: float = 2.0  # Soft knee width
-    oversample_factor: int = 4  # For inter-sample peak detection
-    
+
     def __post_init__(self):
         self.threshold_linear = 10 ** (self.threshold_db / 20)
         self.lookahead_samples = int(self.lookahead_ms * self.sample_rate / 1000)
@@ -58,45 +71,19 @@ class LimiterConfig:
 
 
 class LookaheadLimiter:
-    """Professional lookahead limiter with soft knee and inter-sample peak detection"""
-    
+    """Professional lookahead limiter with soft knee using vectorized processing"""
+
     def __init__(self, config: LimiterConfig):
         self.config = config
-        
-        # Delay buffers for lookahead
-        self.delay_buffers = [
-            deque(maxlen=config.lookahead_samples)
-            for _ in range(config.channels)
-        ]
-        
-        # Initialize delay buffers with zeros
-        for buffer in self.delay_buffers:
-            buffer.extend([0.0] * config.lookahead_samples)
-        
-        # Gain reduction envelope
-        self.envelope = 0.0
-        
-        # Upsampling filter for inter-sample peak detection
-        if config.oversample_factor > 1:
-            # Design a high-quality lowpass filter for upsampling
-            cutoff = 0.45  # Slightly below Nyquist to avoid aliasing
-            self.upsample_filter = signal.firwin(
-                64 * config.oversample_factor,
-                cutoff / config.oversample_factor,
-                window='blackman'
-            )
-        else:
-            self.upsample_filter = None
+        # State variables are initialized lazily in process() on first use
     
     def process(self, audio_chunk: np.ndarray) -> np.ndarray:
         """Process audio chunk with vectorized lookahead limiting"""
         num_samples = len(audio_chunk)
         
-        # Convert deque buffers to numpy arrays for vectorized operations
+        # Initialize state on first use
         if not hasattr(self, 'lookahead_buffer'):
-            # Initialize numpy buffer on first use
             self.lookahead_buffer = np.zeros((self.config.lookahead_samples, self.config.channels))
-            self.envelope_state = np.ones(num_samples)  # Initialize envelope
         
         # Combine lookahead buffer with new audio
         combined = np.vstack([self.lookahead_buffer, audio_chunk])
@@ -133,40 +120,7 @@ class LookaheadLimiter:
         
         # Return only the peaks corresponding to the output samples
         return all_peaks[:num_samples]
-    
-    def _find_lookahead_peak(self) -> float:
-        """Find peak level in lookahead buffer, including inter-sample peaks"""
-        peak = 0.0
-        
-        for ch in range(self.config.channels):
-            # Get buffer as array
-            buffer = np.array(self.delay_buffers[ch])
-            
-            if self.config.oversample_factor > 1:
-                # Upsample to detect inter-sample peaks
-                upsampled = self._upsample(buffer)
-                ch_peak = np.max(np.abs(upsampled))
-            else:
-                ch_peak = np.max(np.abs(buffer))
-            
-            peak = max(peak, ch_peak)
-        
-        return peak
-    
-    def _upsample(self, signal_data: np.ndarray) -> np.ndarray:
-        """Upsample signal for inter-sample peak detection"""
-        # Insert zeros between samples
-        upsampled = np.zeros(len(signal_data) * self.config.oversample_factor)
-        upsampled[::self.config.oversample_factor] = signal_data
-        
-        # Apply lowpass filter
-        filtered = np.convolve(upsampled, self.upsample_filter, mode='same')
-        
-        # Compensate for filter gain
-        filtered *= self.config.oversample_factor
-        
-        return filtered
-    
+
     def _calculate_gain_reduction_vectorized(self, peaks: np.ndarray) -> np.ndarray:
         """Vectorized gain reduction with soft knee"""
         gains = np.ones_like(peaks)
@@ -243,39 +197,13 @@ class LookaheadLimiter:
         
         self.prev_envelope = envelope[-1] if len(envelope) > 0 else self.prev_envelope
         return envelope
-    
-    def _calculate_gain_reduction(self, peak: float) -> float:
-        """Calculate gain reduction with soft knee"""
-        if peak <= self.config.knee_start:
-            # Below knee - no reduction
-            return 1.0
-        elif peak >= self.config.knee_end:
-            # Above knee - full limiting
-            return self.config.threshold_linear / peak
-        else:
-            # In knee region - smooth transition
-            # Calculate position in knee (0 to 1)
-            knee_position = (peak - self.config.knee_start) / (self.config.knee_end - self.config.knee_start)
-            
-            # Quadratic knee curve
-            knee_factor = knee_position * knee_position
-            
-            # Interpolate between no reduction and full limiting
-            no_reduction_gain = 1.0
-            full_limiting_gain = self.config.threshold_linear / peak
-            
-            return no_reduction_gain + (full_limiting_gain - no_reduction_gain) * knee_factor
-    
+
     def reset(self) -> None:
         """Reset limiter state"""
-        # Clear delay buffers
-        for buffer in self.delay_buffers:
-            buffer.clear()
-            buffer.extend([0.0] * self.config.lookahead_samples)
-        
-        # Reset envelope
-        self.envelope = 0.0
-    
+        if hasattr(self, 'lookahead_buffer'):
+            self.lookahead_buffer[:] = 0.0
+        self.prev_envelope = 1.0
+
     def get_latency_samples(self) -> int:
         """Get the latency introduced by the lookahead buffer"""
         return self.config.lookahead_samples
@@ -286,7 +214,7 @@ class BabyNoiseEngineOptimized:
     
     # Class constants
     SUPPORTED_SAMPLE_RATES = [44100, 48000, 88200, 96000, 192000]
-    SUPPORTED_BIT_DEPTHS = [16, 24, 32]
+    SUPPORTED_BIT_DEPTHS = [16, 24]  # FLAC max is 24-bit
     SUPPORTED_NOISE_TYPES = ['white', 'pink', 'brown']
     MAX_DURATION_HOURS = 12  # Safety limit
     
@@ -308,8 +236,7 @@ class BabyNoiseEngineOptimized:
         # Loudness targets (YouTube/streaming optimized)
         self.target_lufs = target_lufs
         self.true_peak_limit = true_peak_limit
-        self.oversample_factor = 2  # Reduced from 4x to 2x for efficiency
-        
+
         # Stereo width (0.0 = mono, 1.0 = full width)
         self.stereo_width = max(0.0, min(1.0, stereo_width))
         
@@ -326,7 +253,8 @@ class BabyNoiseEngineOptimized:
         self._design_all_filters()
         
         # Initialize random number generator with deterministic seed for reproducibility
-        self.base_seed = int(duration_str.__hash__()) & 0x7FFFFFFF
+        # Uses stable SHA-256 hash instead of Python's str.__hash__() which varies per process
+        self.base_seed = stable_seed(f"{noise_type}|{duration_str}|{sample_rate}|{bit_depth}")
         if GPU_AVAILABLE:
             self.rng = cp.random.default_rng(self.base_seed)
         else:
@@ -353,8 +281,7 @@ class BabyNoiseEngineOptimized:
             lookahead_ms=5.0,
             attack_ms=0.5,
             release_ms=50.0,
-            knee_db=2.0,
-            oversample_factor=self.oversample_factor
+            knee_db=2.0
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
         print(f"Using professional lookahead limiter with {limiter_config.lookahead_ms}ms lookahead")
@@ -472,7 +399,7 @@ class BabyNoiseEngineOptimized:
         }
         
         # Use deterministic seed that changes between passes
-        seed = self.base_seed + pass_num * 1000000
+        seed = (self.base_seed + pass_num * 1_000_000) & 0x7FFFFFFF
         if GPU_AVAILABLE:
             self.rng = cp.random.default_rng(seed)
         else:
@@ -592,19 +519,19 @@ class BabyNoiseEngineOptimized:
         """Apply all processing to a single chunk"""
         # Apply stereo width enhancement first (before other processing)
         audio_chunk = self.apply_stereo_width_enhancement(audio_chunk)
-        
+
         # Apply infant EQ
         audio_chunk = self.apply_infant_eq_stateful(audio_chunk)
-        
+
         # Apply compression
         audio_chunk = self.apply_compression_chunk(audio_chunk)
-        
-        # Apply true peak limiting (simplified for chunks)
-        audio_chunk = self.apply_simple_limiting(audio_chunk)
-        
+
+        # Note: Limiter is NOT applied here - it must run after gain normalization
+        # to ensure true-peak limiting is effective. See generate_and_save_optimized().
+
         # Update LUFS measurement state
         self.update_lufs_measurement(audio_chunk)
-        
+
         return audio_chunk
     
     def apply_infant_eq_stateful(self, audio):
@@ -858,8 +785,8 @@ class BabyNoiseEngineOptimized:
         print(f"Sample rate: {self.sample_rate} Hz, Bit depth: {self.bit_depth}-bit")
         
         # Determine subtype
-        subtype_map = {16: 'PCM_16', 24: 'PCM_24', 32: 'PCM_24'}
-        subtype = subtype_map.get(self.bit_depth, 'PCM_24')
+        subtype_map = {16: 'PCM_16', 24: 'PCM_24'}
+        subtype = subtype_map[self.bit_depth]
         
         # Single pass with on-the-fly normalization estimation
         print("\nGenerating with adaptive normalization...")
@@ -911,16 +838,19 @@ class BabyNoiseEngineOptimized:
                 for chunk_idx, chunk_cpu in enumerate(temp_audio):
                     # Apply gain
                     chunk_cpu = chunk_cpu * gain_linear
-                    
+
                     # Apply fade in for first chunk
                     if chunk_idx == 0:
                         fade_samples = min(int(5 * self.sample_rate), len(chunk_cpu))
                         fade_in = np.linspace(0, 1, fade_samples) ** 2
                         chunk_cpu[:fade_samples] *= fade_in[:, np.newaxis]
-                    
+
+                    # Apply true-peak limiting AFTER gain normalization
+                    chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
+
                     # Apply dithering
                     lsb = 1.0 / (2 ** (self.bit_depth - 1))
-                    np_rng = np.random.default_rng(42 + chunk_idx)
+                    np_rng = np.random.default_rng((self.base_seed + 10_000 + chunk_idx) & 0x7FFFFFFF)
                     rpdf1 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
                     rpdf2 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
                     tpdf_dither = (rpdf1 + rpdf2) * lsb
@@ -960,16 +890,19 @@ class BabyNoiseEngineOptimized:
                         else:
                             fade_out = np.linspace(1, 0, fade_samples) ** 2
                             chunk[-fade_samples:] *= fade_out[:, np.newaxis]
-                    
+
                     # Convert to CPU and write
                     if GPU_AVAILABLE and hasattr(chunk, 'get'):
                         chunk_cpu = chunk.get()
                     else:
                         chunk_cpu = chunk
-                    
+
+                    # Apply true-peak limiting AFTER gain normalization
+                    chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
+
                     # Apply dithering
                     lsb = 1.0 / (2 ** (self.bit_depth - 1))
-                    np_rng = np.random.default_rng(42 + chunk_idx)
+                    np_rng = np.random.default_rng((self.base_seed + 10_000 + chunk_idx) & 0x7FFFFFFF)
                     rpdf1 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
                     rpdf2 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
                     tpdf_dither = (rpdf1 + rpdf2) * lsb
@@ -1054,8 +987,7 @@ def benchmark_limiter(chunk_samples=48000, num_chunks=10):
         lookahead_ms=5.0,
         attack_ms=0.5,
         release_ms=50.0,
-        knee_db=2.0,
-        oversample_factor=4
+        knee_db=2.0
     )
     
     # Create limiter instance
