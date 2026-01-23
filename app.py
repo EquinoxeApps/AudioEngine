@@ -27,8 +27,6 @@ def stable_seed(s: str) -> int:
     ) & 0x7FFFFFFF
 
 
-warnings.filterwarnings('ignore')
-
 # Try to import CuPy for GPU acceleration
 try:
     import cupy as cp
@@ -109,15 +107,18 @@ class LookaheadLimiter:
         return output
     
     def _find_lookahead_peaks_vectorized(self, combined_buffer: np.ndarray, num_samples: int) -> np.ndarray:
-        """Truly vectorized peak detection using scipy.ndimage.maximum_filter1d"""
+        """Vectorized forward-looking peak detection using scipy.ndimage.maximum_filter1d"""
         # Take the absolute maximum across channels
         abs_signal = np.abs(combined_buffer).max(axis=1) if combined_buffer.ndim > 1 else np.abs(combined_buffer)
-        
+
         # Use scipy's optimized maximum_filter1d for sliding window maximum
-        # This is compiled C code, orders of magnitude faster than Python loops
-        all_peaks = maximum_filter1d(abs_signal, size=self.config.lookahead_samples, 
+        # origin parameter shifts the window to be forward-looking (true lookahead)
+        # origin=-(L-1)//2 shifts window toward higher indices (future samples)
+        L = self.config.lookahead_samples
+        all_peaks = maximum_filter1d(abs_signal, size=L,
+                                     origin=-(L - 1) // 2,
                                      mode='constant', cval=0.0)
-        
+
         # Return only the peaks corresponding to the output samples
         return all_peaks[:num_samples]
 
@@ -266,15 +267,17 @@ class BabyNoiseEngineOptimized:
         # Initialize LUFS measurement state for streaming with BS.1770-4 gating
         self.lufs_state = {
             'k_weighted_power': [],  # Store power per chunk (not mean square)
+            'ungated_powers': [],  # Fallback safety net
             'momentary_powers': [],  # Store powers for 400ms windows
             'total_samples': 0,
-            'sample_buffer': [],  # Buffer for momentary loudness
+            'sample_buffer': np.empty((0, self.channels), dtype=np.float64),  # NumPy array
             'momentary_window_samples': int(0.4 * self.sample_rate),  # 400ms window
             'hop_samples': int(0.1 * self.sample_rate)  # 100ms hop for 75% overlap
         }
         
-        # Brown noise scaling factor (computed once)
-        self.brown_noise_scale = 0.02  # Empirically determined for -20dB RMS
+        # Brown noise scaling factor (auto-calibrated on first chunk)
+        self.brown_noise_scale = 1.0
+        self._brown_calibrated = False
         
         # Initialize lookahead limiter
         limiter_config = LimiterConfig(
@@ -334,11 +337,10 @@ class BabyNoiseEngineOptimized:
         self.pink_a = np.array([1, -2.494956002, 2.017265875, -0.522189400], dtype=np.float32)
         
         # Brown noise filters
-        # Brown noise filter - proper integration filter using scipy butter
-        # Using a very low cutoff frequency (10 Hz at 48kHz sample rate = 10/24000 = 0.000417)
-        # This creates a better 1/f² characteristic for brown noise
-        self.brown_sos = butter(1, 10.0 / (self.sample_rate / 2), btype='low', output='sos')
-        self.brown_hp_sos = butter(4, 20.0 / nyquist, btype='high', output='sos')  # 20Hz high-pass
+        # Brown noise filter - 2nd order LPF for classic 1/f² roll-off
+        # 150 Hz cutoff creates audible "windy" character while maintaining brown noise spectrum
+        self.brown_sos = butter(2, 150.0 / (self.sample_rate / 2), btype='low', output='sos')
+        self.brown_hp_sos = butter(4, 20.0 / nyquist, btype='high', output='sos')  # 20Hz high-pass for DC removal
         
         # Infant EQ filters
         shelf_freq = 200 / nyquist
@@ -394,20 +396,24 @@ class BabyNoiseEngineOptimized:
         self.filter_states = {}
         self.lufs_state = {
             'k_weighted_power': [],
+            'ungated_powers': [],  # Fallback safety net
             'momentary_powers': [],
             'total_samples': 0,
-            'sample_buffer': [],
+            'sample_buffer': np.empty((0, self.channels), dtype=np.float64),  # NumPy array
             'momentary_window_samples': int(0.4 * self.sample_rate),
             'hop_samples': int(0.1 * self.sample_rate)
         }
-        
+
+        # Reset brown noise calibration for new pass
+        self._brown_calibrated = False
+
         # Use deterministic seed that changes between passes
         seed = (self.base_seed + pass_num * 1_000_000) & 0x7FFFFFFF
         if GPU_AVAILABLE:
             self.rng = cp.random.default_rng(seed)
         else:
             self.rng = np.random.default_rng(seed)
-        
+
         # Reset lookahead limiter
         self.lookahead_limiter.reset()
     
@@ -452,8 +458,6 @@ class BabyNoiseEngineOptimized:
                 filtered[:, ch], self.filter_states['pink_filter'][ch] = \
                     signal.lfilter(self.pink_b, self.pink_a, white_cpu[:, ch], zi=self.filter_states['pink_filter'][ch])
             
-            # Fixed scaling - removed the erroneous 10.0 multiplier
-            filtered = filtered * 0.1
             return cp.asarray(filtered)
         else:
             filtered = np.zeros_like(white_noise)
@@ -468,55 +472,120 @@ class BabyNoiseEngineOptimized:
                 filtered[:, ch], self.filter_states['pink_filter'][ch] = \
                     signal.lfilter(self.pink_b, self.pink_a, white_noise[:, ch], zi=self.filter_states['pink_filter'][ch])
             
-            # Fixed scaling
-            filtered = filtered * 0.1
             return filtered
     
     def generate_brown_noise_chunk(self, chunk_size):
-        """Generate a chunk of brown noise using stateful filtering"""
+        """Generate a chunk of brown noise using stateful filtering with auto-calibration"""
         # Start with white noise
         white = self.generate_white_noise_chunk(chunk_size)
-        
+
         # Convert to CPU for processing
         if GPU_AVAILABLE and hasattr(white, 'get'):
             white_cpu = white.get()
         else:
             white_cpu = white
-        
-        brown = np.zeros_like(white_cpu, dtype=np.float32)
-        
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # SHAPE GUARD: Ensure white_cpu is (N, self.channels)
+        #
+        # Handles three cases:
+        # - (N,) mono 1D array -> (N, channels)
+        # - (N,1) mono 2D array -> (N, channels)
+        # - (N, M) where M > channels -> trim to (N, channels)
+        # ═══════════════════════════════════════════════════════════════════════
+        if white_cpu.ndim == 1:
+            white_cpu = white_cpu[:, None]  # (N,) -> (N,1)
+
+        if white_cpu.shape[1] == 1 and self.channels == 2:
+            white_cpu = np.repeat(white_cpu, 2, axis=1)  # (N,1) -> (N,2)
+
+        if white_cpu.shape[1] > self.channels:
+            white_cpu = white_cpu[:, :self.channels]  # Trim extra channels
+
+        brown = np.zeros_like(white_cpu, dtype=np.float64)  # Use float64 for precision
+
         # Apply brownian filter to each channel with state
         for ch in range(self.channels):
             ch_data = white_cpu[:, ch].astype(np.float64)
-            
+
             if 'brown_filter' not in self.filter_states:
                 self.filter_states['brown_filter'] = {}
-            
+
             if ch not in self.filter_states['brown_filter']:
                 self.filter_states['brown_filter'][ch] = sosfilt_zi(self.brown_sos) * ch_data[0]
-            
+
             filtered, self.filter_states['brown_filter'][ch] = \
                 sosfilt(self.brown_sos, ch_data, zi=self.filter_states['brown_filter'][ch])
-            
+
             # Apply DC removal high-pass filter
             if 'brown_hp' not in self.filter_states:
                 self.filter_states['brown_hp'] = {}
-            
+
             if ch not in self.filter_states['brown_hp']:
                 self.filter_states['brown_hp'][ch] = sosfilt_zi(self.brown_hp_sos) * filtered[0]
-            
+
             filtered, self.filter_states['brown_hp'][ch] = \
                 sosfilt(self.brown_hp_sos, filtered, zi=self.filter_states['brown_hp'][ch])
-            
-            brown[:, ch] = filtered.astype(np.float32)
-        
-        # Apply fixed scaling instead of per-chunk normalization
+
+            brown[:, ch] = filtered
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # AUTO-CALIBRATION: Match brown noise RMS to white noise RMS
+        #
+        # Brown noise filtering drastically reduces level. Instead of guessing
+        # a magic scale factor, we measure and match to white noise level.
+        # This runs once on first chunk, then uses cached scale.
+        # ═══════════════════════════════════════════════════════════════════════
+        if not self._brown_calibrated:
+            # Get reference RMS from white noise (per-channel, then average)
+            white_rms_per_ch = np.sqrt(np.mean(white_cpu.astype(np.float64) ** 2, axis=0))
+            target_rms = float(np.mean(white_rms_per_ch))
+
+            # Get current brown noise RMS (skip first 10% to avoid filter warm-up transient)
+            warmup_samples = max(1, int(chunk_size * 0.1))
+            brown_stable = brown[warmup_samples:, :]
+            if brown_stable.size > 0:
+                brown_rms_per_ch = np.sqrt(np.mean(brown_stable ** 2, axis=0))
+                brown_rms = float(np.mean(brown_rms_per_ch))
+            else:
+                brown_rms = float(np.sqrt(np.mean(brown ** 2)))
+
+            # Calculate scale with safety bounds (in dB for clarity)
+            if brown_rms > 1e-10:
+                scale = target_rms / brown_rms
+            else:
+                print(f"WARNING: Brown noise RMS is near zero ({brown_rms:.2e})")
+                print(f"    This may indicate a problem with the filter or chunk size.")
+                scale = 1.0
+
+            # Clamp scale to reasonable range: ±40dB
+            # -40dB = 0.01x (brown is 100x louder than white - rare but possible)
+            # +40dB = 100x (brown is 100x quieter than white - typical after heavy filtering)
+            min_scale = 10 ** (-40 / 20)  # 0.01
+            max_scale = 10 ** (40 / 20)   # 100
+
+            unclamped_scale = scale
+            scale = float(np.clip(scale, min_scale, max_scale))
+
+            if scale != unclamped_scale:
+                print(f"WARNING: Brown calibration scale clamped from {unclamped_scale:.3f} ({20*np.log10(unclamped_scale):.1f} dB) to {scale:.3f} ({20*np.log10(scale):.1f} dB)")
+                print(f"    This may indicate unusual filter behavior or very short chunks.")
+
+            self.brown_noise_scale = scale
+
+            self._brown_calibrated = True
+            print(f"Brown noise auto-calibrated:")
+            print(f"    White RMS:  {target_rms:.6f}")
+            print(f"    Brown RMS:  {brown_rms:.6f} (before scaling)")
+            print(f"    Scale:      {self.brown_noise_scale:.3f} ({20*np.log10(self.brown_noise_scale):.1f} dB)")
+
+        # Apply calibrated scaling
         brown = brown * self.brown_noise_scale
-        
+
         if GPU_AVAILABLE:
-            return cp.asarray(brown)
+            return cp.asarray(brown.astype(np.float32))
         else:
-            return brown
+            return brown.astype(np.float32)
     
     def apply_processing_chain_chunk(self, audio_chunk):
         """Apply all processing to a single chunk"""
@@ -526,8 +595,11 @@ class BabyNoiseEngineOptimized:
         # Apply infant EQ
         audio_chunk = self.apply_infant_eq_stateful(audio_chunk)
 
-        # Apply compression
-        audio_chunk = self.apply_compression_chunk(audio_chunk)
+        # Compression intentionally removed:
+        # - Noise has naturally consistent dynamics (no loud/quiet parts to balance)
+        # - Compressor's rapid gain modulation adds audible "grain" to smooth signals
+        # - True-peak limiter already handles any peaks
+        # - The apply_compression_chunk() method is kept for potential future use
 
         # Note: Limiter is NOT applied here - it must run after gain normalization
         # to ensure true-peak limiting is effective. See generate_and_save_optimized().
@@ -606,7 +678,39 @@ class BabyNoiseEngineOptimized:
         if GPU_AVAILABLE and hasattr(audio, 'get'):
             return cp.asarray(limited)
         return limited
-    
+
+    def _finalize_chunk(self, chunk_cpu: np.ndarray, chunk_idx: int) -> np.ndarray:
+        """Final stage: true-peak limiting, optional 16-bit dither, clamp.
+
+        Args:
+            chunk_cpu: Audio chunk as NumPy array
+            chunk_idx: Chunk index (used for deterministic dither seed)
+
+        Returns:
+            Processed chunk ready for writing to file (float32, shape (N, channels))
+        """
+        # Normalize dtype and shape (defensive - upstream may vary)
+        chunk_cpu = np.asarray(chunk_cpu, dtype=np.float32)
+
+        if chunk_cpu.ndim == 1:
+            chunk_cpu = chunk_cpu[:, None]
+        if chunk_cpu.shape[1] != self.channels:
+            chunk_cpu = chunk_cpu[:, :self.channels]
+
+        # True-peak limiting AFTER gain normalization
+        chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
+
+        # Dither at 16-bit to decorrelate quantization distortion
+        # Skip at 24-bit (noise floor at -144 dBFS is inaudible)
+        if self.bit_depth == 16:
+            lsb = 1.0 / (2 ** (self.bit_depth - 1))
+            np_rng = np.random.default_rng((self.base_seed + 10_000 + chunk_idx) & 0x7FFFFFFF)
+            tpdf = (np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape) +
+                    np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)) * lsb
+            chunk_cpu = chunk_cpu + tpdf.astype(np.float32)
+
+        return np.clip(chunk_cpu, -1.0, 1.0)
+
     def apply_stereo_width_enhancement(self, audio):
         """Apply stereo width enhancement using allpass filters for decorrelation"""
         if self.stereo_width == 0.0:
@@ -680,7 +784,7 @@ class BabyNoiseEngineOptimized:
             audio_cpu = audio_chunk.get()
         else:
             audio_cpu = audio_chunk
-        
+
         # Apply K-weighting
         k_weighted = np.zeros_like(audio_cpu, dtype=np.float64)
         for ch in range(self.channels):
@@ -700,71 +804,115 @@ class BabyNoiseEngineOptimized:
                 signal.lfilter(self.lufs_pre_b, self.lufs_pre_a, ch_data, zi=self.filter_states['lufs_pre'][ch])
             k_weighted[:, ch], self.filter_states['lufs_rlb'][ch] = \
                 signal.lfilter(self.lufs_rlb_b, self.lufs_rlb_a, temp, zi=self.filter_states['lufs_rlb'][ch])
-        
-        # Add samples to buffer for momentary loudness calculation
-        self.lufs_state['sample_buffer'].extend(k_weighted.tolist())
-        
+
+        # Add samples to buffer for momentary loudness calculation (NumPy array, not list)
+        buf = self.lufs_state['sample_buffer']
+        self.lufs_state['sample_buffer'] = np.vstack([buf, k_weighted]) if buf.size > 0 else k_weighted.copy()
+
         # Process complete 400ms windows with 75% overlap (100ms hop)
-        while len(self.lufs_state['sample_buffer']) >= self.lufs_state['momentary_window_samples']:
+        buf = self.lufs_state['sample_buffer']
+        win_samples = self.lufs_state['momentary_window_samples']
+        hop_samples = self.lufs_state['hop_samples']
+
+        while buf.shape[0] >= win_samples:
             # Extract 400ms window
-            window = np.array(self.lufs_state['sample_buffer'][:self.lufs_state['momentary_window_samples']])
+            window = buf[:win_samples]
             # Hop by 100ms for 75% overlap
-            self.lufs_state['sample_buffer'] = self.lufs_state['sample_buffer'][self.lufs_state['hop_samples']:]
-            
+            buf = buf[hop_samples:]
+
             # Calculate power for this window
             channel_powers = np.mean(window ** 2, axis=0)  # Mean over time for each channel
             total_power = np.sum(channel_powers)  # Sum channel powers
-            
+
             # Calculate momentary loudness
             if total_power > 0:
+                # Always collect ungated K-weighted power (fallback safety net)
+                self.lufs_state['ungated_powers'].append(total_power)
+
                 momentary_lufs = -0.691 + 10 * np.log10(total_power)
-                
+
                 # Apply absolute gating (-70 LUFS threshold)
                 if momentary_lufs > -70:
                     self.lufs_state['momentary_powers'].append(total_power)
                     self.lufs_state['k_weighted_power'].append(total_power)
-        
+
+        # Store remaining buffer
+        self.lufs_state['sample_buffer'] = buf
+
         self.lufs_state['total_samples'] += len(audio_chunk)
     
     def calculate_final_lufs(self):
         """Calculate final LUFS from accumulated measurements with BS.1770-4 two-stage gating"""
-        if not self.lufs_state['k_weighted_power']:
-            return -70.0
-        
         # Process any remaining samples in buffer
-        if len(self.lufs_state['sample_buffer']) > 0:
-            window = np.array(self.lufs_state['sample_buffer'])
-            channel_powers = np.mean(window ** 2, axis=0)
+        buf = self.lufs_state['sample_buffer']
+        if buf.size > 0:
+            channel_powers = np.mean(buf ** 2, axis=0)
             total_power = np.sum(channel_powers)
-            
+
             if total_power > 0:
+                # Collect ungated power
+                self.lufs_state['ungated_powers'].append(total_power)
                 momentary_lufs = -0.691 + 10 * np.log10(total_power)
                 if momentary_lufs > -70:  # Absolute gating
                     self.lufs_state['k_weighted_power'].append(total_power)
-        
-        # Stage 1: Absolute gating (already done during collection)
+
+        # Clear the buffer to prevent double-counting on subsequent calls
+        self.lufs_state['sample_buffer'] = np.empty((0, self.channels), dtype=np.float64)
+
+        # Try gated powers first (normal BS.1770 behavior)
         powers = np.array(self.lufs_state['k_weighted_power'])
-        
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # FALLBACK: If all samples were gated out, use ungated K-weighted powers
+        #
+        # This is a SAFETY NET - after fixing scaling, this should rarely trigger.
+        # If you see this message often, the generator scaling is still wrong.
+        # ═══════════════════════════════════════════════════════════════════════
         if len(powers) == 0:
+            ungated = self.lufs_state.get('ungated_powers', [])
+            if len(ungated) == 0:
+                print("")
+                print("WARNING: No LUFS measurements collected at all!")
+                print("    This should never happen - check audio generation.")
+                print("")
+                return -70.0
+
+            powers = np.array(ungated)
+            print("")
+            print("LUFS FALLBACK TRIGGERED")
+            print(f"    Using ungated K-weighted powers ({len(powers)} samples)")
+            print("    All samples were below -70 LUFS absolute gate.")
+            print("    This indicates generator scaling is still too quiet!")
+            print("")
+
+            # Compute LUFS directly from ungated mean power (skip relative gating)
+            mean_power = np.mean(powers)
+            if mean_power > 0:
+                lufs = -0.691 + 10 * np.log10(mean_power)
+                return lufs
             return -70.0
-        
-        # Calculate ungated mean
-        ungated_mean = np.mean(powers)
-        
-        if ungated_mean <= 0:
+
+        # ═══════════════════════════════════════════════════════════════════════
+        # NORMAL PATH: BS.1770 with relative gating
+        # ═══════════════════════════════════════════════════════════════════════
+
+        # Calculate mean of absolute-gated powers (these passed the -70 LUFS gate)
+        abs_gated_mean = np.mean(powers)
+
+        if abs_gated_mean <= 0:
             return -70.0
-        
-        # Stage 2: Relative gating (-10 LU below ungated mean)
-        relative_threshold = ungated_mean * (10 ** (-10 / 10))  # -10 dB relative
+
+        # Stage 2: Relative gating (-10 LU below absolute-gated mean)
+        relative_threshold = abs_gated_mean * (10 ** (-10 / 10))  # -10 dB relative
         gated_powers = powers[powers > relative_threshold]
-        
+
         if len(gated_powers) == 0:
             return -70.0
-        
+
         # Final gated mean
         final_mean = np.mean(gated_powers)
         lufs = -0.691 + 10 * np.log10(final_mean)
-        
+
         return lufs
     
     def generate_and_save_optimized(self, filename, progress_callback=None):
@@ -833,8 +981,33 @@ class BabyNoiseEngineOptimized:
                 # Estimate LUFS from initial chunks
                 estimated_lufs = self.calculate_final_lufs()
                 gain_db = self.target_lufs - estimated_lufs
+
+                # ═══════════════════════════════════════════════════════════════════════
+                # SANITY CHECK: Warn if gain is extreme
+                #
+                # After proper calibration, gain should be ~20-30 dB, not 50+.
+                # Extreme gain indicates the generator scaling is wrong.
+                # ═══════════════════════════════════════════════════════════════════════
+                if gain_db > 35:
+                    print("")
+                    print(f"WARNING: Extreme gain needed ({gain_db:.1f} dB)")
+                    print(f"    Expected: ~20-30 dB after proper calibration")
+                    print(f"    This indicates {self.noise_type} noise generator is too quiet.")
+                    print("    Check:")
+                    print("    - Pink: was `filtered *= 0.1` removed from both GPU/CPU paths?")
+                    print("    - Brown: is auto-calibration printing its message?")
+                    print("    - White: is initial_scale set correctly (~0.1)?")
+                    print("")
+
+                if gain_db < -10:
+                    print("")
+                    print(f"WARNING: Large negative gain needed ({gain_db:.1f} dB)")
+                    print(f"    This indicates {self.noise_type} noise generator is too loud.")
+                    print("    Check scaling factors - something may be amplifying too much.")
+                    print("")
+
                 gain_linear = 10 ** (gain_db / 20)
-                
+
                 print(f"Estimated LUFS: {estimated_lufs:.1f}, applying gain: {gain_db:.1f} dB")
                 
                 # Write estimation chunks with gain
@@ -848,22 +1021,12 @@ class BabyNoiseEngineOptimized:
                         fade_in = np.linspace(0, 1, fade_samples) ** 2
                         chunk_cpu[:fade_samples] *= fade_in[:, np.newaxis]
 
-                    # Apply true-peak limiting AFTER gain normalization
-                    chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
-
-                    # Apply dithering
-                    lsb = 1.0 / (2 ** (self.bit_depth - 1))
-                    np_rng = np.random.default_rng((self.base_seed + 10_000 + chunk_idx) & 0x7FFFFFFF)
-                    rpdf1 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
-                    rpdf2 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
-                    tpdf_dither = (rpdf1 + rpdf2) * lsb
-                    chunk_cpu = np.clip(chunk_cpu + tpdf_dither, -1.0, 1.0)
-                    
+                    chunk_cpu = self._finalize_chunk(chunk_cpu, chunk_idx)
                     f.write(chunk_cpu)
-                    
+
                     percent = int((chunk_idx + 1) / total_chunks * 100)
                     report_progress("Generating", percent)
-                
+
                 # Continue with remaining chunks
                 for chunk_idx in range(estimation_chunks, total_chunks):
                     chunk_start = chunk_idx * self.chunk_samples
@@ -900,17 +1063,7 @@ class BabyNoiseEngineOptimized:
                     else:
                         chunk_cpu = chunk
 
-                    # Apply true-peak limiting AFTER gain normalization
-                    chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
-
-                    # Apply dithering
-                    lsb = 1.0 / (2 ** (self.bit_depth - 1))
-                    np_rng = np.random.default_rng((self.base_seed + 10_000 + chunk_idx) & 0x7FFFFFFF)
-                    rpdf1 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
-                    rpdf2 = np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)
-                    tpdf_dither = (rpdf1 + rpdf2) * lsb
-                    chunk_cpu = np.clip(chunk_cpu + tpdf_dither, -1.0, 1.0)
-                    
+                    chunk_cpu = self._finalize_chunk(chunk_cpu, chunk_idx)
                     f.write(chunk_cpu)
                     
                     # Report progress

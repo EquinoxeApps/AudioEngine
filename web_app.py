@@ -9,6 +9,7 @@ import uuid
 import random
 import threading
 import time
+import json
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify, send_file, Response
 from app import BabyNoiseEngineOptimized
@@ -176,12 +177,12 @@ def progress_stream(task_id):
             with tasks_lock:
                 task = tasks.get(task_id)
                 if not task:
-                    yield f"data: {jsonify({'error': 'Task not found'}).get_data(as_text=True)}\n\n"
+                    yield f"data: {json.dumps({'error': 'Task not found'})}\n\n"
                     break
 
                 data = task.to_dict()
 
-            yield f"data: {jsonify(data).get_data(as_text=True)}\n\n"
+            yield f"data: {json.dumps(data)}\n\n"
 
             if data['status'] in ['complete', 'error']:
                 break
