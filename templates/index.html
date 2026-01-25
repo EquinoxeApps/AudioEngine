@@ -220,6 +220,23 @@
                     </div>
                 </div>
 
+                <!-- Brown Noise Variant (shown only when brown selected) -->
+                <div id="brown-variant-section" class="mb-8 hidden">
+                    <label class="block text-sleep-200 text-sm font-medium mb-3">Brown Noise Style</label>
+                    <div class="grid grid-cols-2 gap-4">
+                        <button type="button" onclick="selectBrownVariant('deep')" id="brown-deep"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🌊 Deep</span>
+                            <p class="text-sleep-300 text-sm mt-2">Heavy bass rumble, like distant thunder</p>
+                        </button>
+                        <button type="button" onclick="selectBrownVariant('classic')" id="brown-classic"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🌬️ Classic</span>
+                            <p class="text-sleep-300 text-sm mt-2">Balanced warmth, like ocean waves</p>
+                        </button>
+                    </div>
+                </div>
+
                 <!-- Duration Slider -->
                 <div class="mb-8">
                     <div class="flex justify-between items-center mb-3">
@@ -380,6 +397,7 @@
     <script>
         // State
         let selectedNoiseType = 'pink';
+        let selectedBrownVariant = 'deep';
         let currentTaskId = null;
         let currentSeed = null;
         let eventSource = null;
@@ -398,6 +416,28 @@
                 card.classList.remove('selected');
             });
             document.getElementById(`noise-${type}`).classList.add('selected');
+
+            // Show/hide brown variant section
+            const brownSection = document.getElementById('brown-variant-section');
+            if (type === 'brown') {
+                brownSection.classList.remove('hidden');
+            } else {
+                brownSection.classList.add('hidden');
+            }
+        }
+
+        // Brown variant selection
+        function selectBrownVariant(variant) {
+            selectedBrownVariant = variant;
+
+            // Update UI
+            document.getElementById('brown-deep').classList.remove('border-sleep-400');
+            document.getElementById('brown-deep').classList.add('border-transparent');
+            document.getElementById('brown-classic').classList.remove('border-sleep-400');
+            document.getElementById('brown-classic').classList.add('border-transparent');
+
+            document.getElementById(`brown-${variant}`).classList.remove('border-transparent');
+            document.getElementById(`brown-${variant}`).classList.add('border-sleep-400');
         }
 
         // Duration controls
@@ -479,7 +519,8 @@
                     body: JSON.stringify({
                         noise_type: noiseType,
                         duration: duration,
-                        seed: seed
+                        seed: seed,
+                        brown_variant: selectedBrownVariant
                     })
                 });
 

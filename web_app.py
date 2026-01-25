@@ -28,11 +28,12 @@ tasks_lock = threading.Lock()
 
 class GenerationTask:
     """Represents a noise generation task"""
-    def __init__(self, task_id, noise_type, duration_minutes, seed):
+    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='deep'):
         self.task_id = task_id
         self.noise_type = noise_type
         self.duration_minutes = duration_minutes
         self.seed = seed
+        self.brown_variant = brown_variant
         self.progress = 0
         self.status = 'pending'  # pending, generating, complete, error
         self.filename = None
@@ -45,6 +46,7 @@ class GenerationTask:
             'noise_type': self.noise_type,
             'duration_minutes': self.duration_minutes,
             'seed': self.seed,
+            'brown_variant': self.brown_variant,
             'progress': self.progress,
             'status': self.status,
             'filename': self.filename,
@@ -80,7 +82,8 @@ def generate_noise_worker(task_id):
             sample_rate=48000,
             bit_depth=24,
             stereo_width=0.5,
-            seed=task.seed
+            seed=task.seed,
+            brown_variant=task.brown_variant
         )
 
         # Change to outputs directory for generation
@@ -140,9 +143,14 @@ def start_generation():
         except (ValueError, TypeError):
             return jsonify({'error': 'Invalid seed value'}), 400
 
+    # Handle brown variant
+    brown_variant = data.get('brown_variant', 'deep')
+    if brown_variant not in ['deep', 'classic']:
+        brown_variant = 'deep'
+
     # Create task
     task_id = str(uuid.uuid4())
-    task = GenerationTask(task_id, noise_type, duration_minutes, seed)
+    task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant)
 
     with tasks_lock:
         tasks[task_id] = task
