@@ -12,6 +12,7 @@ from scipy.signal import butter, sosfilt, sosfilt_zi, lfilter_zi
 from scipy.ndimage import maximum_filter1d
 from dataclasses import dataclass
 import hashlib
+import os
 from datetime import datetime
 
 
@@ -204,9 +205,17 @@ class BabyNoiseEngineOptimized:
 
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
                  peak_limit_dbfs=-1.5, target_lufs=-14.0, stereo_width=0.3, seed=None,
-                 brown_variant='deep'):
+                 brown_variant='deep', audience='baby', texture='smooth'):
         # Validate inputs
         self._validate_inputs(noise_type, sample_rate, bit_depth)
+
+        if audience not in ('baby', 'adult'):
+            raise ValueError(f"Unsupported audience: {audience}. Must be 'baby' or 'adult'")
+        self.audience = audience
+
+        if texture not in ('raw', 'smooth'):
+            raise ValueError(f"Unsupported texture: {texture}. Must be 'raw' or 'smooth'")
+        self.texture = texture
 
         self.noise_type = noise_type.lower()
         self.duration_seconds = self._parse_duration(duration_str)
@@ -245,23 +254,7 @@ class BabyNoiseEngineOptimized:
         self.rng = np.random.default_rng(self.base_seed)
 
         # Initialize LUFS measurement state with ring buffer (prevents O(n²) memory growth)
-        momentary_window_samples = int(0.4 * self.sample_rate)  # 400ms
-        hop_samples = int(0.1 * self.sample_rate)  # 100ms
-        lufs_buffer_size = momentary_window_samples * 3  # Only need ~2 windows + margin
-
-        self.lufs_state = {
-            'k_weighted_power': [],
-            'ungated_powers': [],
-            'momentary_powers': [],
-            'total_samples': 0,
-            # Ring buffer implementation
-            'sample_buffer': np.zeros((lufs_buffer_size, self.channels), dtype=np.float64),
-            'buffer_write_idx': 0,
-            'buffer_valid_samples': 0,
-            'buffer_size': lufs_buffer_size,
-            'momentary_window_samples': momentary_window_samples,
-            'hop_samples': hop_samples
-        }
+        self._init_lufs_state()
 
         # Brown noise scaling factor (auto-calibrated on first chunk)
         self.brown_noise_scale = 1.0
@@ -364,28 +357,61 @@ class BabyNoiseEngineOptimized:
 
         # HF smoothing filter - reduces harshness in white/pink noise
         # Brown noise already has negligible HF content due to 150Hz LPF
-        if self.noise_type == 'white':
-            # Stage 1: Warmth shaping (high shelf for color)
-            self.hf_smoothing_sos = self._design_shelf_filter(
-                3000 / nyquist,
-                gain_db=-8.0,
-                filter_type='high',
-                S=0.5
-            )
-            # Stage 2: Acoustic ceiling (LPF) - eliminates "static tail" above 8kHz
-            # 2nd-order Butterworth gives -12dB/octave rolloff
-            self.hf_lpf_sos = butter(2, 8000 / nyquist, btype='low', output='sos')
-        elif self.noise_type == 'pink':
-            self.hf_smoothing_sos = self._design_shelf_filter(
-                4000 / nyquist,
-                gain_db=-4.0,
-                filter_type='high',
-                S=0.7
-            )
-            self.hf_lpf_sos = None  # Pink doesn't need LPF - already soft
+        if self.audience == 'adult':
+            # Adult mode: lighter HF warmth — remove digital harshness without changing noise color
+            if self.noise_type == 'white':
+                self.hf_smoothing_sos = self._design_shelf_filter(
+                    6000 / nyquist, gain_db=-3.0, filter_type='high', S=0.7)
+                self.hf_lpf_sos = None  # No LPF for adult white
+            elif self.noise_type == 'pink':
+                self.hf_smoothing_sos = self._design_shelf_filter(
+                    8000 / nyquist, gain_db=-2.0, filter_type='high', S=0.8)
+                self.hf_lpf_sos = None
+            else:  # brown
+                self.hf_smoothing_sos = None
+                self.hf_lpf_sos = None
         else:
-            self.hf_smoothing_sos = None
-            self.hf_lpf_sos = None  # Brown has no HF content anyway
+            # Baby mode: full HF shaping for infant safety
+            if self.noise_type == 'white':
+                # Stage 1: Warmth shaping (high shelf for color)
+                self.hf_smoothing_sos = self._design_shelf_filter(
+                    3000 / nyquist,
+                    gain_db=-8.0,
+                    filter_type='high',
+                    S=0.5
+                )
+                # Stage 2: Acoustic ceiling (LPF) - eliminates "static tail" above 8kHz
+                # 2nd-order Butterworth gives -12dB/octave rolloff
+                self.hf_lpf_sos = butter(2, 8000 / nyquist, btype='low', output='sos')
+            elif self.noise_type == 'pink':
+                self.hf_smoothing_sos = self._design_shelf_filter(
+                    4000 / nyquist,
+                    gain_db=-4.0,
+                    filter_type='high',
+                    S=0.7
+                )
+                self.hf_lpf_sos = None  # Pink doesn't need LPF - already soft
+            else:
+                self.hf_smoothing_sos = None
+                self.hf_lpf_sos = None  # Brown has no HF content anyway
+
+        # Texture smoothing filters (independent of audience)
+        if self.texture == 'smooth':
+            if self.noise_type == 'white':
+                self.texture_shelf_sos = self._design_shelf_filter(
+                    8000 / nyquist, gain_db=-2.0, filter_type='high', S=0.7)
+                self.texture_lpf_sos = butter(1, 15000 / nyquist, btype='low', output='sos')
+            elif self.noise_type == 'pink':
+                self.texture_shelf_sos = self._design_shelf_filter(
+                    9000 / nyquist, gain_db=-1.0, filter_type='high', S=0.8)
+                self.texture_lpf_sos = None
+            else:  # brown
+                self.texture_shelf_sos = self._design_shelf_filter(
+                    10000 / nyquist, gain_db=-0.5, filter_type='high', S=0.9)
+                self.texture_lpf_sos = None
+        else:
+            self.texture_shelf_sos = None
+            self.texture_lpf_sos = None
 
         # Pink noise IIR filter coefficients (Kellet-style)
         self.pink_iir_coeffs = np.array([0.99886, 0.99332, 0.96900], dtype=np.float64)
@@ -474,11 +500,8 @@ class BabyNoiseEngineOptimized:
 
         return signal.tf2sos(b, a)
 
-    def reset_for_pass(self, pass_num):
-        """Reset state for a new pass"""
-        self.filter_states = {}
-
-        # Reset LUFS ring buffer
+    def _init_lufs_state(self):
+        """Initialize or reset LUFS measurement state"""
         momentary_window_samples = int(0.4 * self.sample_rate)
         hop_samples = int(0.1 * self.sample_rate)
         lufs_buffer_size = momentary_window_samples * 3
@@ -496,6 +519,24 @@ class BabyNoiseEngineOptimized:
             'hop_samples': hop_samples
         }
 
+    def _generate_noise_chunk(self, chunk_size):
+        """Generate a chunk of noise based on the configured noise type"""
+        if self.noise_type == 'white':
+            return self.generate_white_noise_chunk(chunk_size)
+        elif self.noise_type == 'pink':
+            return self.generate_pink_noise_chunk(chunk_size)
+        elif self.noise_type == 'brown':
+            return self.generate_brown_noise_chunk(chunk_size)
+        else:
+            raise ValueError(f"Unknown noise type: {self.noise_type}")
+
+    def reset_for_pass(self, pass_num):
+        """Reset state for a new pass"""
+        self.filter_states = {}
+
+        # Reset LUFS ring buffer
+        self._init_lufs_state()
+
         # Reset brown noise calibration for new pass
         self._brown_calibrated = False
 
@@ -505,6 +546,14 @@ class BabyNoiseEngineOptimized:
         # Use deterministic seed that changes between passes
         seed = (self.base_seed + pass_num * 1_000_000) & 0x7FFFFFFF
         self.rng = np.random.default_rng(seed)
+
+        # Reset spectral drift state for texture dynamics
+        if hasattr(self, '_spectral_drift_state'):
+            self._spectral_drift_state = {}
+        if hasattr(self, '_drift_sos_cache'):
+            del self._drift_sos_cache
+        if hasattr(self, '_last_drift_freq'):
+            del self._last_drift_freq
 
         # Reset lookahead limiter
         self.lookahead_limiter.reset()
@@ -651,12 +700,18 @@ class BabyNoiseEngineOptimized:
         brown = brown * self.brown_noise_scale
         return brown.astype(np.float32)
 
-    def apply_processing_chain_chunk(self, audio_chunk):
+    def apply_processing_chain_chunk(self, audio_chunk, chunk_idx=0):
         """Apply all processing to a single chunk"""
-        # Apply infant EQ FIRST (tame HF before stereo processing)
+        # Apply infant/audience EQ FIRST
         audio_chunk = self.apply_infant_eq_stateful(audio_chunk)
 
-        # Apply stereo width enhancement AFTER EQ
+        # Apply texture HF smoothing (independent of audience EQ)
+        audio_chunk = self.apply_texture_smoothing(audio_chunk)
+
+        # Apply organic dynamics (amplitude breathing, spectral drift, stereo wander)
+        audio_chunk = self.apply_organic_dynamics(audio_chunk, chunk_idx)
+
+        # Apply stereo width enhancement AFTER EQ and dynamics
         audio_chunk = self.apply_stereo_width_enhancement(audio_chunk)
 
         # Update LUFS measurement state
@@ -669,23 +724,25 @@ class BabyNoiseEngineOptimized:
         audio_cpu = audio
         filtered = audio_cpu.copy()
 
-        # Initialize filter states if needed
-        if 'eq_shelf' not in self.filter_states:
-            self.filter_states['eq_shelf'] = {}
-            for ch in range(self.channels):
-                self.filter_states['eq_shelf'][ch] = sosfilt_zi(self.eq_shelf_sos) * filtered[0, ch]
+        # Infant EQ: low shelf boost + peaking cut (baby mode only)
+        if self.audience == 'baby':
+            # Initialize filter states if needed
+            if 'eq_shelf' not in self.filter_states:
+                self.filter_states['eq_shelf'] = {}
+                for ch in range(self.channels):
+                    self.filter_states['eq_shelf'][ch] = sosfilt_zi(self.eq_shelf_sos) * filtered[0, ch]
 
-        if 'eq_notch' not in self.filter_states:
-            self.filter_states['eq_notch'] = {}
-            for ch in range(self.channels):
-                self.filter_states['eq_notch'][ch] = sosfilt_zi(self.eq_notch_sos) * filtered[0, ch]
+            if 'eq_notch' not in self.filter_states:
+                self.filter_states['eq_notch'] = {}
+                for ch in range(self.channels):
+                    self.filter_states['eq_notch'][ch] = sosfilt_zi(self.eq_notch_sos) * filtered[0, ch]
 
-        # Apply filters with state
-        for ch in range(self.channels):
-            filtered[:, ch], self.filter_states['eq_shelf'][ch] = \
-                sosfilt(self.eq_shelf_sos, filtered[:, ch], zi=self.filter_states['eq_shelf'][ch])
-            filtered[:, ch], self.filter_states['eq_notch'][ch] = \
-                sosfilt(self.eq_notch_sos, filtered[:, ch], zi=self.filter_states['eq_notch'][ch])
+            # Apply filters with state
+            for ch in range(self.channels):
+                filtered[:, ch], self.filter_states['eq_shelf'][ch] = \
+                    sosfilt(self.eq_shelf_sos, filtered[:, ch], zi=self.filter_states['eq_shelf'][ch])
+                filtered[:, ch], self.filter_states['eq_notch'][ch] = \
+                    sosfilt(self.eq_notch_sos, filtered[:, ch], zi=self.filter_states['eq_notch'][ch])
 
         # Apply HF smoothing for white/pink noise (reduces harshness)
         if self.hf_smoothing_sos is not None:
@@ -711,6 +768,127 @@ class BabyNoiseEngineOptimized:
                     sosfilt(self.hf_lpf_sos, filtered[:, ch], zi=self.filter_states['eq_hf_lpf'][ch])
 
         return filtered
+
+    def apply_texture_smoothing(self, audio):
+        """Apply texture smoothing HF shelf (independent of audience EQ)"""
+        if self.texture != 'smooth':
+            return audio
+
+        filtered = audio.copy()
+
+        # Texture HF shelf
+        if self.texture_shelf_sos is not None:
+            if 'texture_shelf' not in self.filter_states:
+                self.filter_states['texture_shelf'] = {}
+                for ch in range(self.channels):
+                    self.filter_states['texture_shelf'][ch] = sosfilt_zi(self.texture_shelf_sos) * filtered[0, ch]
+            for ch in range(self.channels):
+                filtered[:, ch], self.filter_states['texture_shelf'][ch] = \
+                    sosfilt(self.texture_shelf_sos, filtered[:, ch], zi=self.filter_states['texture_shelf'][ch])
+
+        # Texture LPF (white noise only)
+        if self.texture_lpf_sos is not None:
+            if 'texture_lpf' not in self.filter_states:
+                self.filter_states['texture_lpf'] = {}
+                for ch in range(self.channels):
+                    self.filter_states['texture_lpf'][ch] = sosfilt_zi(self.texture_lpf_sos) * 0.0
+            for ch in range(self.channels):
+                filtered[:, ch], self.filter_states['texture_lpf'][ch] = \
+                    sosfilt(self.texture_lpf_sos, filtered[:, ch], zi=self.filter_states['texture_lpf'][ch])
+
+        return filtered
+
+    def apply_organic_dynamics(self, audio_chunk, chunk_idx):
+        """Apply organic dynamics: slow amplitude breathing, spectral drift, and stereo wander.
+
+        Uses deterministic LFOs seeded from base_seed so dynamics are reproducible
+        and consistent across the two-pass processing.
+        """
+        if self.texture != 'smooth':
+            return audio_chunk
+
+        chunk_size = len(audio_chunk)
+        # Global sample position for continuous LFO phase
+        sample_offset = chunk_idx * self.chunk_samples
+        t = (np.arange(chunk_size) + sample_offset) / self.sample_rate  # time in seconds
+
+        output = audio_chunk.copy()
+
+        # ── Layer 1: Amplitude Breathing ──
+        # Slow random-ish volume swell, 2-3 dB peak-to-peak
+        # Use sum of 3 sine waves at incommensurate frequencies for organic feel
+        breath = (
+            0.4 * np.sin(2 * np.pi * t / 8.3)   +  # ~8s period
+            0.35 * np.sin(2 * np.pi * t / 12.7)  +  # ~13s period
+            0.25 * np.sin(2 * np.pi * t / 21.1)     # ~21s period
+        )
+        # Scale to ±1.5 dB (total swing ~3 dB)
+        breath_db = breath * 1.5
+        breath_gain = 10 ** (breath_db / 20.0)
+        output = output * breath_gain[:, np.newaxis]
+
+        # ── Layer 2: Spectral Drift ──
+        # Slowly modulate a very wide bandpass filter center frequency
+        if not hasattr(self, '_spectral_drift_state'):
+            self._spectral_drift_state = {}
+
+        drift = (
+            0.5 * np.sin(2 * np.pi * t / 15.9) +
+            0.3 * np.sin(2 * np.pi * t / 23.3) +
+            0.2 * np.sin(2 * np.pi * t / 37.7)
+        )
+
+        # Noise-type-specific center frequency and modulation range
+        if self.noise_type == 'white':
+            center_freq = 4000.0
+            mod_range = 1500.0
+            gain_db = 1.5
+        elif self.noise_type == 'pink':
+            center_freq = 1500.0
+            mod_range = 500.0
+            gain_db = 1.0
+        else:  # brown
+            center_freq = 300.0
+            mod_range = 100.0
+            gain_db = 0.8
+
+        # Apply drift as a slow-varying gentle peaking filter
+        # One filter per 1s chunk is perceptually smooth given the slow drift periods
+        avg_drift = float(np.mean(drift))
+        mod_freq = center_freq + avg_drift * mod_range
+        mod_freq = max(50.0, min(mod_freq, self.sample_rate / 2 - 1000))
+        nyquist = self.sample_rate / 2
+
+        # Only redesign filter when frequency has moved enough to matter
+        if not hasattr(self, '_drift_sos_cache') or not hasattr(self, '_last_drift_freq') or abs(mod_freq - self._last_drift_freq) > 5.0:
+            self._drift_sos_cache = self._design_peaking_filter(mod_freq / nyquist, gain_db=gain_db, Q=0.3)
+            self._last_drift_freq = mod_freq
+        drift_sos = self._drift_sos_cache
+
+        if 'spectral_drift' not in self.filter_states:
+            self.filter_states['spectral_drift'] = {}
+            for ch in range(self.channels):
+                self.filter_states['spectral_drift'][ch] = sosfilt_zi(drift_sos) * 0.0
+
+        for ch in range(self.channels):
+            output[:, ch], self.filter_states['spectral_drift'][ch] = \
+                sosfilt(drift_sos, output[:, ch], zi=self.filter_states['spectral_drift'][ch])
+
+        # ── Layer 3: Stereo Wander ──
+        # Slowly drift the L/R balance for spatial movement
+        wander = (
+            0.5 * np.sin(2 * np.pi * t / 19.1) +
+            0.3 * np.sin(2 * np.pi * t / 31.3) +
+            0.2 * np.sin(2 * np.pi * t / 11.7)
+        )
+        # Scale to ±0.8 dB of L/R imbalance (very subtle)
+        pan_db = wander * 0.8
+        left_gain = 10 ** (pan_db / 20.0)
+        right_gain = 10 ** (-pan_db / 20.0)
+        output[:, 0] *= left_gain
+        output[:, 1] *= right_gain
+
+        return output
 
     def apply_compression_chunk(self, audio, threshold_db=-20, ratio=2):
         """Apply compression to a chunk"""
@@ -903,14 +1081,25 @@ class BabyNoiseEngineOptimized:
 
     def generate_and_save_optimized(self, filename, progress_callback=None):
         """Generate and save audio using two-pass processing for accurate LUFS"""
-        import os
 
-        filename = os.path.basename(filename)
-        if not filename.endswith('.flac'):
-            filename += '.flac'
+        # If filename is just a name (no directory), use current working directory
+        # If filename is a full path, use it as-is
+        if os.path.dirname(filename):
+            output_path = filename
+        else:
+            output_path = os.path.join(os.getcwd(), filename)
 
-        if not filename or filename.startswith('.'):
+        # Ensure .flac extension
+        if not output_path.endswith('.flac'):
+            output_path += '.flac'
+
+        # Security: validate the basename
+        basename = os.path.basename(output_path)
+        if not basename or basename.startswith('.'):
             raise ValueError("Invalid filename")
+
+        # Ensure output directory exists
+        os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
 
         def report_progress(stage, percent):
             if progress_callback:
@@ -933,14 +1122,8 @@ class BabyNoiseEngineOptimized:
             chunk_end = min(chunk_start + self.chunk_samples, self.total_samples)
             chunk_size = chunk_end - chunk_start
 
-            if self.noise_type == 'white':
-                chunk = self.generate_white_noise_chunk(chunk_size)
-            elif self.noise_type == 'pink':
-                chunk = self.generate_pink_noise_chunk(chunk_size)
-            elif self.noise_type == 'brown':
-                chunk = self.generate_brown_noise_chunk(chunk_size)
-
-            chunk = self.apply_processing_chain_chunk(chunk)
+            chunk = self._generate_noise_chunk(chunk_size)
+            chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
 
             # Track peak for gain limiting
             chunk_peak = np.max(np.abs(chunk))
@@ -974,77 +1157,71 @@ class BabyNoiseEngineOptimized:
         subtype_map = {16: 'PCM_16', 24: 'PCM_24'}
         subtype = subtype_map[self.bit_depth]
 
+        with sf.SoundFile(output_path, 'w', samplerate=self.sample_rate,
+                         channels=self.channels, subtype=subtype, format='FLAC') as f:
+
+            for chunk_idx in range(total_chunks):
+                chunk_start = chunk_idx * self.chunk_samples
+                chunk_end = min(chunk_start + self.chunk_samples, self.total_samples)
+                chunk_size = chunk_end - chunk_start
+
+                chunk = self._generate_noise_chunk(chunk_size)
+                chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
+                chunk = chunk * gain_linear
+
+                # Apply fades
+                if chunk_idx == 0:
+                    fade_samples = min(int(5 * self.sample_rate), len(chunk))
+                    fade_in = np.linspace(0, 1, fade_samples) ** 2
+                    chunk[:fade_samples] *= fade_in[:, np.newaxis]
+
+                if chunk_idx == total_chunks - 1:
+                    fade_samples = min(int(5 * self.sample_rate), chunk_size)
+                    fade_out = np.linspace(1, 0, fade_samples) ** 2
+                    chunk[-fade_samples:] *= fade_out[:, np.newaxis]
+
+                chunk_cpu = self._finalize_chunk(chunk, chunk_idx)
+                f.write(chunk_cpu)
+                report_progress("Generating", 50 + int((chunk_idx + 1) / total_chunks * 50))
+
+            # Drain the limiter's lookahead buffer
+            flush_samples = self.lookahead_limiter.get_latency_samples()
+            if flush_samples > 0:
+                silence = np.zeros((flush_samples, self.channels), dtype=np.float32)
+                final_tail = self.lookahead_limiter.process(silence)
+                f.write(np.clip(final_tail, -1.0, 1.0))
+
+        # Add metadata
         try:
-            with sf.SoundFile(filename, 'w', samplerate=self.sample_rate,
-                             channels=self.channels, subtype=subtype, format='FLAC') as f:
-
-                for chunk_idx in range(total_chunks):
-                    chunk_start = chunk_idx * self.chunk_samples
-                    chunk_end = min(chunk_start + self.chunk_samples, self.total_samples)
-                    chunk_size = chunk_end - chunk_start
-
-                    if self.noise_type == 'white':
-                        chunk = self.generate_white_noise_chunk(chunk_size)
-                    elif self.noise_type == 'pink':
-                        chunk = self.generate_pink_noise_chunk(chunk_size)
-                    elif self.noise_type == 'brown':
-                        chunk = self.generate_brown_noise_chunk(chunk_size)
-
-                    chunk = self.apply_processing_chain_chunk(chunk)
-                    chunk = chunk * gain_linear
-
-                    # Apply fades
-                    if chunk_idx == 0:
-                        fade_samples = min(int(5 * self.sample_rate), len(chunk))
-                        fade_in = np.linspace(0, 1, fade_samples) ** 2
-                        chunk[:fade_samples] *= fade_in[:, np.newaxis]
-
-                    if chunk_idx == total_chunks - 1:
-                        fade_samples = min(int(5 * self.sample_rate), chunk_size)
-                        fade_out = np.linspace(1, 0, fade_samples) ** 2
-                        chunk[-fade_samples:] *= fade_out[:, np.newaxis]
-
-                    chunk_cpu = self._finalize_chunk(chunk, chunk_idx)
-                    f.write(chunk_cpu)
-                    report_progress("Generating", 50 + int((chunk_idx + 1) / total_chunks * 50))
-
-                # Drain the limiter's lookahead buffer
-                flush_samples = self.lookahead_limiter.get_latency_samples()
-                if flush_samples > 0:
-                    silence = np.zeros((flush_samples, self.channels), dtype=np.float32)
-                    final_tail = self.lookahead_limiter.process(silence)
-                    f.write(np.clip(final_tail, -1.0, 1.0))
-
-            # Add metadata
-            try:
-                from mutagen.flac import FLAC
-                audio_file = FLAC(filename)
-                audio_file.clear()
+            from mutagen.flac import FLAC
+            audio_file = FLAC(output_path)
+            audio_file.clear()
+            if self.audience == 'baby':
                 audio_file['TITLE'] = f'{self.noise_type.capitalize()} Noise for Babies'
-                audio_file['ARTIST'] = 'Baby Noise Engine (Optimized)'
                 audio_file['ALBUM'] = 'Sleep Sounds for Infants'
-                audio_file['DATE'] = str(datetime.now().year)
-                audio_file['GENRE'] = 'Ambient'
-                audio_file['COMMENT'] = f'Duration: {self.duration_seconds/60:.1f} min, LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBFS, Type: {self.noise_type}'
-                audio_file['ENCODER'] = 'Baby Noise Engine Optimized v2.1'
-                audio_file.save()
-                print("Metadata embedded successfully!")
-            except ImportError:
-                print("Warning: mutagen not installed, metadata not embedded")
-            except Exception as e:
-                print(f"Warning: Could not embed metadata: {e}")
-
-            print(f"\nTarget LUFS: {self.target_lufs:.1f}")
-            print(f"Audio saved: {filename}")
-            report_progress("Complete", 100)
-
+            else:
+                audio_file['TITLE'] = f'{self.noise_type.capitalize()} Noise'
+                audio_file['ALBUM'] = 'Focus & Sleep Sounds'
+            audio_file['ARTIST'] = 'Baby Noise Engine (Optimized)'
+            audio_file['DATE'] = str(datetime.now().year)
+            audio_file['GENRE'] = 'Ambient'
+            audio_file['COMMENT'] = f'Duration: {self.duration_seconds/60:.1f} min, LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBFS, Type: {self.noise_type}, Audience: {self.audience}, Texture: {self.texture}'
+            audio_file['ENCODER'] = 'Baby Noise Engine Optimized v2.3'
+            audio_file.save()
+            print("Metadata embedded successfully!")
+        except ImportError:
+            print("Warning: mutagen not installed, metadata not embedded")
         except Exception as e:
-            raise e
+            print(f"Warning: Could not embed metadata: {e}")
+
+        print(f"\nTarget LUFS: {self.target_lufs:.1f}")
+        print(f"Audio saved: {output_path}")
+        report_progress("Complete", 100)
 
 
 def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
-                   stereo_width=0.3, brown_variant='deep'):
-    """Main function to generate baby noise using optimized engine"""
+                   stereo_width=0.3, brown_variant='deep', audience='baby', texture='smooth'):
+    """Main function to generate noise using optimized engine"""
 
     def progress_callback(stage, percent):
         if show_progress:
@@ -1055,10 +1232,13 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
             noise_type=noise_type,
             duration_str=duration,
             stereo_width=stereo_width,
-            brown_variant=brown_variant
+            brown_variant=brown_variant,
+            audience=audience,
+            texture=texture
         )
 
-        filename = f"baby_{noise_type}_noise_{duration.replace(' ', '_')}_optimized.flac"
+        prefix = 'baby' if audience == 'baby' else 'adult'
+        filename = f"{prefix}_{noise_type}_noise_{duration.replace(' ', '_')}_optimized.flac"
         engine.generate_and_save_optimized(filename, progress_callback if show_progress else None)
 
         return filename
@@ -1081,7 +1261,21 @@ if __name__ == "__main__":
     # Parse brown variant from args
     brown_variant = 'classic' if '--brown-classic' in sys.argv else 'deep'
 
-    # Example: Generate 30 minutes of pink noise with progress
-    output_file = main_optimized(noise_type='pink', duration='30 mins', show_progress=True, brown_variant=brown_variant)
+    # Parse audience mode
+    audience = 'adult' if '--adult' in sys.argv else 'baby'
+
+    # Parse texture mode
+    texture = 'raw' if '--raw' in sys.argv else 'smooth'
+
+    # Parse noise type
+    noise_type = 'pink'  # default
+    if '--noise' in sys.argv:
+        idx = sys.argv.index('--noise')
+        if idx + 1 < len(sys.argv):
+            noise_type = sys.argv[idx + 1]
+
+    # Generate 30 minutes of noise with progress
+    output_file = main_optimized(noise_type=noise_type, duration='30 mins', show_progress=True,
+                                 brown_variant=brown_variant, audience=audience, texture=texture)
     if output_file:
         print(f"\nOptimized generation complete! Output: {output_file}")

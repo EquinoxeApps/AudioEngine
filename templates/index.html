@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Baby Sleep Noise Generator</title>
+    <title>Sleep & Focus Noise Generator</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
         tailwind.config = {
@@ -157,10 +157,10 @@
                 </svg>
             </div>
             <h1 class="text-3xl md:text-5xl font-bold mb-3 bg-gradient-to-r from-sleep-200 to-white bg-clip-text text-transparent">
-                Baby Sleep Noise Generator
+                Sleep & Focus Noise Generator
             </h1>
             <p class="text-sleep-200 text-lg md:text-xl max-w-2xl mx-auto">
-                Generate soothing, high-quality noise to help your little one drift off to dreamland
+                Generate high-quality noise for baby sleep, focus, study & relaxation
             </p>
         </header>
 
@@ -168,6 +168,40 @@
         <main class="max-w-4xl mx-auto">
             <!-- Generator Card -->
             <div class="glass-card rounded-3xl p-6 md:p-10 shadow-2xl">
+
+                <!-- Audience Mode Selection -->
+                <div class="mb-8">
+                    <label class="block text-sleep-200 text-sm font-medium mb-4">Content Mode</label>
+                    <div class="grid grid-cols-2 gap-4">
+                        <button type="button" onclick="selectAudience('baby')" id="audience-baby"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">👶 Baby</span>
+                            <p class="text-sleep-300 text-sm mt-2">Infant-safe EQ with extra warmth shaping</p>
+                        </button>
+                        <button type="button" onclick="selectAudience('adult')" id="audience-adult"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🎧 Adult</span>
+                            <p class="text-sleep-300 text-sm mt-2">Spectrally accurate for focus, study & sleep</p>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Texture Mode Selection -->
+                <div class="mb-8">
+                    <label class="block text-sleep-200 text-sm font-medium mb-4">Sound Texture</label>
+                    <div class="grid grid-cols-2 gap-4">
+                        <button type="button" onclick="selectTexture('smooth')" id="texture-smooth"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🌊 Smooth</span>
+                            <p class="text-sleep-300 text-sm mt-2">Natural, organic sound with gentle dynamics</p>
+                        </button>
+                        <button type="button" onclick="selectTexture('raw')" id="texture-raw"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">📐 Raw</span>
+                            <p class="text-sleep-300 text-sm mt-2">Pure, unprocessed reference noise</p>
+                        </button>
+                    </div>
+                </div>
 
                 <!-- Noise Type Selection -->
                 <div class="mb-8">
@@ -291,7 +325,7 @@
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/>
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
                     </svg>
-                    Generate Sleep Noise
+                    Generate Noise
                 </button>
             </div>
 
@@ -390,7 +424,7 @@
         <!-- Footer -->
         <footer class="text-center mt-16 text-sleep-400 text-sm">
             <p>Generates broadcast-quality 48kHz/24-bit FLAC audio</p>
-            <p class="mt-2">Optimized for infant hearing with professional DSP processing</p>
+            <p class="mt-2">Professional DSP processing with audience-optimized EQ</p>
         </footer>
     </div>
 
@@ -398,6 +432,8 @@
         // State
         let selectedNoiseType = 'pink';
         let selectedBrownVariant = 'deep';
+        let selectedAudience = 'baby';
+        let selectedTexture = 'smooth';
         let currentTaskId = null;
         let currentSeed = null;
         let eventSource = null;
@@ -424,6 +460,32 @@
             } else {
                 brownSection.classList.add('hidden');
             }
+        }
+
+        // Audience selection
+        function selectAudience(audience) {
+            selectedAudience = audience;
+
+            document.getElementById('audience-baby').classList.remove('border-sleep-400');
+            document.getElementById('audience-baby').classList.add('border-transparent');
+            document.getElementById('audience-adult').classList.remove('border-sleep-400');
+            document.getElementById('audience-adult').classList.add('border-transparent');
+
+            document.getElementById(`audience-${audience}`).classList.remove('border-transparent');
+            document.getElementById(`audience-${audience}`).classList.add('border-sleep-400');
+        }
+
+        // Texture selection
+        function selectTexture(texture) {
+            selectedTexture = texture;
+
+            document.getElementById('texture-smooth').classList.remove('border-sleep-400');
+            document.getElementById('texture-smooth').classList.add('border-transparent');
+            document.getElementById('texture-raw').classList.remove('border-sleep-400');
+            document.getElementById('texture-raw').classList.add('border-transparent');
+
+            document.getElementById(`texture-${texture}`).classList.remove('border-transparent');
+            document.getElementById(`texture-${texture}`).classList.add('border-sleep-400');
         }
 
         // Brown variant selection
@@ -520,7 +582,9 @@
                         noise_type: noiseType,
                         duration: duration,
                         seed: seed,
-                        brown_variant: selectedBrownVariant
+                        brown_variant: selectedBrownVariant,
+                        audience: selectedAudience,
+                        texture: selectedTexture
                     })
                 });
 
@@ -631,7 +695,7 @@
             // Update download info
             const duration = parseInt(document.getElementById('duration-slider').value);
             document.getElementById('download-info').textContent =
-                `${selectedNoiseType.charAt(0).toUpperCase() + selectedNoiseType.slice(1)} noise - ${formatDuration(duration)} - High-quality FLAC`;
+                `${selectedNoiseType.charAt(0).toUpperCase() + selectedNoiseType.slice(1)} noise (${selectedAudience}) - ${formatDuration(duration)} - High-quality FLAC`;
         }
 
         function showError(message) {

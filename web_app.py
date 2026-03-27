@@ -28,12 +28,14 @@ tasks_lock = threading.Lock()
 
 class GenerationTask:
     """Represents a noise generation task"""
-    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='deep'):
+    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='deep', audience='baby', texture='smooth'):
         self.task_id = task_id
         self.noise_type = noise_type
         self.duration_minutes = duration_minutes
         self.seed = seed
         self.brown_variant = brown_variant
+        self.audience = audience
+        self.texture = texture
         self.progress = 0
         self.status = 'pending'  # pending, generating, complete, error
         self.filename = None
@@ -47,6 +49,8 @@ class GenerationTask:
             'duration_minutes': self.duration_minutes,
             'seed': self.seed,
             'brown_variant': self.brown_variant,
+            'audience': self.audience,
+            'texture': self.texture,
             'progress': self.progress,
             'status': self.status,
             'filename': self.filename,
@@ -71,7 +75,8 @@ def generate_noise_worker(task_id):
 
         # Generate unique filename
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f"baby_{task.noise_type}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
+        prefix = 'baby' if task.audience == 'baby' else 'adult'
+        filename = f"{prefix}_{task.noise_type}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
         filepath = os.path.join(OUTPUTS_DIR, filename)
 
         # Create engine and generate
@@ -83,17 +88,12 @@ def generate_noise_worker(task_id):
             bit_depth=24,
             stereo_width=0.5,
             seed=task.seed,
-            brown_variant=task.brown_variant
+            brown_variant=task.brown_variant,
+            audience=task.audience,
+            texture=task.texture
         )
 
-        # Change to outputs directory for generation
-        original_dir = os.getcwd()
-        os.chdir(OUTPUTS_DIR)
-
-        try:
-            engine.generate_and_save_optimized(filename, progress_callback)
-        finally:
-            os.chdir(original_dir)
+        engine.generate_and_save_optimized(filepath, progress_callback)
 
         # Update task on completion
         with tasks_lock:
@@ -148,9 +148,19 @@ def start_generation():
     if brown_variant not in ['deep', 'classic']:
         brown_variant = 'deep'
 
+    # Handle audience mode
+    audience = data.get('audience', 'baby')
+    if audience not in ['baby', 'adult']:
+        return jsonify({'error': "Invalid audience. Must be 'baby' or 'adult'"}), 400
+
+    # Handle texture mode
+    texture = data.get('texture', 'smooth')
+    if texture not in ['raw', 'smooth']:
+        texture = 'smooth'
+
     # Create task
     task_id = str(uuid.uuid4())
-    task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant)
+    task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant, audience, texture)
 
     with tasks_lock:
         tasks[task_id] = task
