@@ -1,0 +1,82 @@
+# Noise Texture Preferences for a White/Brown/Pink Noise YouTube Channel: Smoothed vs. Static
+
+## TL;DR
+- **Across every audience segment, the weight of user preference and acoustic reasoning favors SMOOTHED, low-passed, warmer noise (pink/brown-leaning) over raw, hissy, TV-static white noise** — the recurring complaint about pure white noise is that it is "harsh," "hissy," and "grating," while deep/warm textures are described as "soothing," "softer," and "enveloping."
+- **The one important exception is masking coverage:** full-spectrum white noise masks a broader range of intrusions (including high-pitched tinnitus and sudden household sounds), so the channel should not eliminate highs entirely — it should tame them, not delete them.
+- **Practical bottom line:** produce a "deep but not muffled" house sound — a gently low-passed spectrum with a high-shelf roll-off starting around 1–3 kHz, mastered near YouTube's −14 LUFS playback target, with a separate, even softer/rumblier profile for the infant line and a slightly brighter/broadband option offered for tinnitus maskers.
+
+## Key Findings
+
+**1. The dominant preference signal is "deep/warm/smooth good, hissy/harsh/static bad."** Across app descriptions, clinician commentary, and user accounts, white noise is repeatedly characterized as "hissy," "static," "harsh," "bright," and "grating," while pink and brown noise are described as "softer," "warmer," "deeper," "gentler," and "more enveloping." myNoise's creator (audio engineer Dr. Stéphane Pigeon) explains the acoustic reason: "Even though all frequencies are produced with equal intensity, White Noise sounds much brighter than one might expect... As a result, people often prefer listening to Pink Noise... or Brown Noise."
+
+**2. This is because human hearing is most sensitive in the high frequencies.** Flat-spectrum ("white") energy is perceived as top-heavy and bright. Pink noise applies a −3 dB/octave roll-off; brown noise applies a steeper −6 dB/octave roll-off. Both push energy toward the lows, which listeners perceive as calmer and less fatiguing over long listening sessions.
+
+**3. Segment differences are real but all point the same direction (toward smoothing), with nuances:**
+   - **Infants/baby sleep:** Strongest case for smoothed/deep noise. The womb is a low-pass environment — maternal tissue and amniotic fluid substantially attenuate frequencies above ~500 Hz, leaving a deep rumble. Pediatric sleep guidance distinguishes "high-pitch, hissy" noise (alerting) from "low-pitch, rumbly" noise (sleep-inducing).
+   - **Adults for sleep:** Prefer smoothed; many "find it difficult to sleep when listening to the hiss of white noise and prefer instead the more neutral sound of pink noise."
+   - **Adults for focus (esp. ADHD):** Strong, culturally visible preference for brown noise, driven partly by long-session listening tolerance — white noise is "harsh, fatiguing, and even irritating" over hours, while brown "feels softer and more enveloping."
+   - **Tinnitus:** Split. Many prefer softer brown/pink because white's high-frequency content aggravates their tinnitus; but full-spectrum white gives broader masking. Match to tinnitus pitch.
+   - **Misophonia:** Users generally use any steady broadband/low sound to mask trigger sounds; deeper textures are commonly favored for comfort.
+
+**4. Sleep science is suggestive, not conclusive — and one widely-cited 2025 "brown noise is less unpleasant" paper was RETRACTED.** The best-known positive finding is Northwestern's pink-noise work — Papalambros NA, Santostasi G, Malkani RG, Braun R, Weintraub S, Paller KA, Zee PC, *Frontiers in Human Neuroscience* 2017;11:109 (doi:10.3389/fnhum.2017.00109) — a small study of 13 adults aged 60+ across two nights (acoustic vs. sham) in which recall improvement "was three times larger after pink-noise stimulation." Critically, it used **closed-loop bursts timed to slow-wave oscillations, not continuous playback**; Zee described the stimulus as "just noticeable enough that the brain realizes it's there, but not enough to disturb sleep." A 2023 study found continuous open-loop pink noise did NOT increase deep sleep vs. silence. Separately, Færøvik UH, Vikene K, Specht K, *Frontiers in Neuroscience* 19:1488682 (published 25 April 2025; n=84 and n=1,280; GEMS-9 scale), which reported that "white noise was considered more uneasy than brown noise, pink noise, and voice recordings," was **retracted on 13 October 2025** (Front. Neurosci. 19:1720154): "a retrospective spectral analysis... uncovered that the stimuli contained only the lower frequency range from 0 Hz up to 15 kHz (for pink noise only up to 10 kHz)... The conclusions reported in the article are therefore no longer supported by the data." Cite it only as a cautionary example, not as evidence.
+
+**5. Infant safety is a spectral + loudness issue, not just loudness.** The landmark study — Hugh SC, Wolter NE, Propst EJ, Gordon KA, Cushing SL, Papsin BC, *Pediatrics* April 2014;133(4):677–681 (Hospital for Sick Children, Toronto) — tested 14 machines and found "Three machines produced output levels >85 A-weighted dB" at 30 cm, with mean output of 79 dBA at 30 cm, 71 dBA at 100 cm, and 63 dBA at 200 cm; "Maximum sound levels at 30 cm were >50 A-weighted dB for all devices." The recommended noise limit in infant nurseries/NICUs is 50 dBA averaged over one hour, and the AAP advises placing the machine as far as possible from the infant (≈7 feet / 200 cm), never in or on the crib, at lowest volume for the shortest duration. Because the ear is less sensitive to lows, a deeper (pink/brown) spectrum is inherently gentler on infant hearing at a given perceived loudness.
+
+**6. Competitive landscape rewards long, loopable, deep/soothing content.** The category leader, Relaxing White Noise (created 6 April 2012), had grown by August 2026 to 4.5M subscribers, 2.7B lifetime views and ~1,300 videos per Social Blade, with vidIQ reporting ~31.48M views in a trailing 30-day window; individual videos have exceeded 200M views. The commercial model rewards 8–12 hour loopable videos that maximize background/watch-time (and YouTube Premium payouts). Brown noise has surged as a search-and-content trend, with "deep brown noise" and "smooth brown noise" now common video titles.
+
+## Details
+
+### User-preference evidence (with representative language)
+The vocabulary is remarkably consistent. White/raw noise draws negative descriptors: "hissy," "harsh," "static," "grating," "bright," "too high," "like nails on a chalkboard." Smoothed/deep noise draws positive descriptors: "deep," "warm," "soft," "gentle," "rumble," "muffled roar," "enveloping," "soothing."
+
+Representative examples:
+- A first-person account: "deep brown noise makes me feel more comfortable and at ease than white noise does... White noise... makes me feel like I am on the beach during the middle of the day, which is just not as soothing."
+- A parenting account: "The standard white static has a lot of high-frequency hissing that can sound super harsh to our ears... I switched our machine to the rain setting because the static hiss was giving me a stress headache, and [my baby] seemed to sleep deeper."
+- On ADHD focus: brown noise "feels softer and more enveloping" and, over long focus sessions, "many people find white noise harsh, fatiguing, and even irritating."
+- On tinnitus (audiologist relaying patients): "Some found the more pronounced high-frequency sounds in white noise to exacerbate their tinnitus percept and thus preferred the 'softer' sound of brown noise."
+
+Counter-signal (do not over-smooth): a substantial minority genuinely prefer crisp, full-spectrum white — especially some tinnitus users needing high-frequency masking, and people who find brown "too muffled." In Barozzi et al., *International Tinnitus Journal* ("Effects of Tinnitus Retraining Therapy with Different Colours of Sound," 20 patients), "Two thirds of the patients preferred white noise, making it the most appealing amongst the options... as it was perceived to overshadow the tinnitus pitch more effectively" — some favored brown/red, and none preferred pink. So "smooth" should mean tamed highs, not absent highs.
+
+### Segment-by-segment
+**Infants.** The acoustic model here is the womb. Research on externally-recorded womb sounds (PLOS One, 2018) found a "predominance of low frequency noise" with high/mid bands attenuated; fetal hearing below ~500 Hz develops first, and maternal tissue "substantially reduces sound pressure levels at frequencies above 500 Hz." MIT computational-audition work (2022) even suggests early low-frequency-biased exposure supports auditory development. Pediatric sleep practitioners draw the sharpest texture line for this segment: high-pitch hissy noise is alerting (good for stopping a cry, bad for sleep), low-pitch rumbly noise is sleep-inducing. **Recommendation: the deepest, warmest, most low-passed profile of any of the channel's content.**
+
+**Adults, sleep.** Similar direction, less extreme. Pink noise is the sweet spot most sources land on for sleep — deep enough to avoid hiss, but retaining some mid/high content for masking. Consistency matters: steady rainfall-like sounds beat sounds with bursts.
+
+**Adults, focus / ADHD.** The ADHD community has a visible, self-reported preference for brown noise. The proposed mechanisms (optimal-arousal theory, stochastic resonance) remain unproven and largely anecdotal — the underlying research is thin and mostly on white noise in children. But for production purposes, the listening-tolerance argument is the robust one: deeper noise is more comfortable over multi-hour focus sessions.
+
+**Tinnitus / misophonia.** Most divided segment. Match texture to the intrusion: brown/pink for low-pitched tinnitus and for users who find white aggravating; broadband white (or even a notched profile centered on the tinnitus pitch) for high-pitched tinnitus needing coverage. Sound level should be at or below a "soft conversation" (40–50 dB) — enough to soften tinnitus but not become the focus.
+
+### What the science actually supports (and doesn't)
+- Pink-noise/deep-sleep-memory benefit is real but demonstrated with closed-loop, brainwave-timed stimulation (Northwestern 2017), not the continuous playback a YouTube video provides. Continuous open-loop pink noise showed no deep-sleep benefit vs. silence in a 2023 study.
+- "Noise as a sleep aid" reviews (e.g., Riedy et al., 2021) find continuous background noise may improve sleep continuity for some by masking, but evidence is mixed and quality is limited.
+- Claims that a specific noise color is scientifically "best" are not well supported; preference and tolerance dominate.
+
+### YouTube production/loudness context
+YouTube normalizes playback to approximately −14 LUFS integrated and only turns loud content DOWN (it does not turn quiet content up); the true-peak reference is −1 dBTP. Practical implication: master the noise bed to about −14 LUFS integrated with −1 dBTP true peak so it plays at a consistent, comfortable level relative to other content and the platform has nothing to attenuate. Do not master hot. Because these are steady, non-dynamic signals, integrated LUFS ≈ momentary LUFS, so the meter reading is stable and easy to hit. (You can verify the applied gain on any live video via right-click → "Stats for nerds" → "Volume / Normalized.")
+
+## Recommendations
+
+**Adopt a "deep but not muffled" house sound as the channel's default.**
+1. **Start from pink or brown as the base, not flat white.** For adult sleep/focus, a brown-leaning bed (energy concentrated in lows) with a gentle high-shelf roll-off. Retain some content up to ~8–10 kHz so it doesn't sound dead/muffled — the goal is warm, not lifeless.
+2. **Spectral shaping specifics:**
+   - Apply a high-shelf attenuation beginning around 1–3 kHz, rolling off progressively above it. Brown noise's characteristic −6 dB/octave slope is the "deep" end; pink's −3 dB/octave is the "balanced" end. Consider offering both as separate videos.
+   - Use a gentle low-pass (not a brick wall) so the top end tapers naturally rather than sounding abruptly cut.
+   - Avoid a total high-frequency void; the most-praised examples still have subtle presence.
+3. **Two distinct product lines:**
+   - **Infant line:** the deepest, warmest, most heavily low-passed profile — emulate the womb (rumbly, steady, no high hiss, no sudden bursts). Add on-screen/description safety guidance: keep volume ≤50 dB, place the speaker/device ~7 feet (200 cm) from the baby, never in the crib, and don't run at max. This builds trust with the r/NewParents / r/beyondthebump audience and aligns with the AAP and the Hugh et al. (2014) findings.
+   - **Adult line:** a brown/pink "deep" default for sleep and focus, PLUS at least one brighter, broadband "classic white/static" option and one "notched"/mid-forward option explicitly labeled for tinnitus masking, since that segment is split (~two-thirds of tinnitus patients preferred white in Barozzi et al.) and some need the highs.
+4. **Loudness:** master to ≈ −14 LUFS integrated, −1 dBTP true peak. Keep it steady (no slow swells) for sleep loops. Provide long (8–10 hr) black-screen loops to maximize watch-time/Premium revenue, matching category leaders like Relaxing White Noise.
+5. **Merchandise the texture in titles/thumbnails:** use the exact words that resonate — "deep," "smooth," "warm," "soft," "brown noise," "no harsh hiss." Test "smoothed brown noise" and "deep brown noise" titles against plain "white noise" to ride the brown-noise search trend.
+
+**Benchmarks that would change these recommendations:**
+- If A/B testing shows your audience's watch-time and retention are higher on brighter/full-spectrum white videos, lighten the high-shelf attenuation for that segment.
+- If comments on infant videos ask for "more hiss to stop crying," offer a separate short "calming/shushing" track (louder, hissier) distinct from the sleep-maintenance loop — matching the pediatric distinction between calming a cry and maintaining sleep.
+- If tinnitus-labeled videos underperform, consolidate to one brighter masking option rather than several.
+
+## Caveats
+- **Preference is individual and the evidence base is soft.** Every reputable source stresses there is no universally "best" noise color; it varies by person. Treat these as directional defaults, not guarantees.
+- **A key 2025 paper was retracted.** The Frontiers in Neuroscience (Færøvik et al.) "white noise is more uneasy" finding was retracted on 13 October 2025 because the test stimuli were band-limited (only up to ~15 kHz), invalidating the conclusions. Do not rely on it.
+- **Pink-noise sleep/memory benefits come from timed (closed-loop) stimulation**, which a passive YouTube loop cannot replicate; continuous playback benefits are mostly about masking and comfort, and are mixed in the literature.
+- **User-quote attribution is partly indirect.** Some quoted preferences here are drawn from blogs, app stores, and clinician summaries rather than directly retrievable Reddit threads (Reddit comment pages are largely not crawlable by search tools). The vocabulary pattern is highly consistent across all sources, but exact per-comment Reddit attribution could not be fully verified.
+- **Infant safety guidance is about protecting hearing**, not a claim that any spectrum is therapeutically superior for sleep; the deeper spectrum is simply gentler on hearing at equal loudness.
+- **YouTube's exact normalization behavior can vary** by device, content, and user settings; −14 LUFS/−1 dBTP is a reliable working reference rather than a formally published hard spec.

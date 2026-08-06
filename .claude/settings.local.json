@@ -1,7 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python:*)"
+      "Bash(python:*)",
+      "PowerShell(python -c \"import numpy; print\\(numpy.__version__\\)\")",
+      "PowerShell(.venv\\\\Scripts\\\\python.exe -c \"import numpy, scipy, soundfile; print\\('numpy', numpy.__version__, '| scipy', scipy.__version__\\)\")"
     ]
   }
 }

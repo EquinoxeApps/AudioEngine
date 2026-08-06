@@ -258,17 +258,49 @@
                 <div id="brown-variant-section" class="mb-8 hidden">
                     <label class="block text-sleep-200 text-sm font-medium mb-3">Brown Noise Style</label>
                     <div class="grid grid-cols-2 gap-4">
-                        <button type="button" onclick="selectBrownVariant('deep')" id="brown-deep"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🌊 Deep</span>
-                            <p class="text-sleep-300 text-sm mt-2">Heavy bass rumble, like distant thunder</p>
-                        </button>
                         <button type="button" onclick="selectBrownVariant('classic')" id="brown-classic"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
                             <span class="font-semibold text-lg">🌬️ Classic</span>
-                            <p class="text-sleep-300 text-sm mt-2">Balanced warmth, like ocean waves</p>
+                            <p class="text-sleep-300 text-sm mt-2">Balanced warmth, like ocean waves — works on phone speakers</p>
+                        </button>
+                        <button type="button" onclick="selectBrownVariant('deep')" id="brown-deep"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🌊 Deep</span>
+                            <p class="text-sleep-300 text-sm mt-2">Heavy bass rumble, like distant thunder — headphones recommended</p>
                         </button>
                     </div>
+                </div>
+
+                <!-- Sound Profile (shown only when white noise selected) -->
+                <div id="profile-section" class="mb-8 hidden">
+                    <label class="block text-sleep-200 text-sm font-medium mb-3">Sound Profile</label>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <button type="button" onclick="selectProfile('standard')" id="profile-standard"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🏠 Standard</span>
+                            <p class="text-sleep-300 text-sm mt-2">Deep, warm house sound — tamed highs, no harsh hiss</p>
+                        </button>
+                        <button type="button" onclick="selectProfile('classic')" id="profile-classic"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">📺 Classic</span>
+                            <p class="text-sleep-300 text-sm mt-2">Bright, full-spectrum static</p>
+                        </button>
+                        <button type="button" onclick="selectProfile('tinnitus')" id="profile-tinnitus"
+                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
+                            <span class="font-semibold text-lg">🔊 Tinnitus</span>
+                            <p class="text-sleep-300 text-sm mt-2">Broadband masking with mid-forward presence</p>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Infant safety note (shown only when baby audience selected) -->
+                <div id="baby-safety-note" class="mb-8 rounded-xl bg-sleep-800/50 border border-sleep-600 p-4">
+                    <p class="text-sleep-200 text-sm font-medium mb-1">🍼 Infant hearing safety</p>
+                    <p class="text-sleep-300 text-sm">
+                        Keep playback volume at or below 50 dBA (soft shower level), place the speaker
+                        ~7 ft (200 cm) from the baby, never in or on the crib, and use the lowest
+                        effective volume for the shortest needed duration.
+                    </p>
                 </div>
 
                 <!-- Duration Slider -->
@@ -431,9 +463,10 @@
     <script>
         // State
         let selectedNoiseType = 'pink';
-        let selectedBrownVariant = 'deep';
+        let selectedBrownVariant = 'classic';
         let selectedAudience = 'baby';
         let selectedTexture = 'smooth';
+        let selectedProfile = 'standard';
         let currentTaskId = null;
         let currentSeed = null;
         let eventSource = null;
@@ -460,6 +493,14 @@
             } else {
                 brownSection.classList.add('hidden');
             }
+
+            // Show/hide sound profile section (white noise only)
+            const profileSection = document.getElementById('profile-section');
+            if (type === 'white') {
+                profileSection.classList.remove('hidden');
+            } else {
+                profileSection.classList.add('hidden');
+            }
         }
 
         // Audience selection
@@ -473,6 +514,14 @@
 
             document.getElementById(`audience-${audience}`).classList.remove('border-transparent');
             document.getElementById(`audience-${audience}`).classList.add('border-sleep-400');
+
+            // Show/hide infant safety note
+            const safetyNote = document.getElementById('baby-safety-note');
+            if (audience === 'baby') {
+                safetyNote.classList.remove('hidden');
+            } else {
+                safetyNote.classList.add('hidden');
+            }
         }
 
         // Texture selection
@@ -500,6 +549,19 @@
 
             document.getElementById(`brown-${variant}`).classList.remove('border-transparent');
             document.getElementById(`brown-${variant}`).classList.add('border-sleep-400');
+        }
+
+        // Sound profile selection (white noise only)
+        function selectProfile(profile) {
+            selectedProfile = profile;
+
+            ['standard', 'classic', 'tinnitus'].forEach(p => {
+                document.getElementById(`profile-${p}`).classList.remove('border-sleep-400');
+                document.getElementById(`profile-${p}`).classList.add('border-transparent');
+            });
+
+            document.getElementById(`profile-${profile}`).classList.remove('border-transparent');
+            document.getElementById(`profile-${profile}`).classList.add('border-sleep-400');
         }
 
         // Duration controls
@@ -584,7 +646,8 @@
                         seed: seed,
                         brown_variant: selectedBrownVariant,
                         audience: selectedAudience,
-                        texture: selectedTexture
+                        texture: selectedTexture,
+                        profile: selectedProfile
                     })
                 });
 

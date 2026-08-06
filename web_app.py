@@ -10,6 +10,7 @@ import random
 import threading
 import time
 import json
+import traceback
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify, send_file, Response
 from app import BabyNoiseEngineOptimized
@@ -25,10 +26,19 @@ os.makedirs(OUTPUTS_DIR, exist_ok=True)
 tasks = {}
 tasks_lock = threading.Lock()
 
+# Maximum number of generations running at once (each is a CPU-heavy two-pass job)
+MAX_CONCURRENT_GENERATIONS = 2
+
+# How long completed/failed tasks are kept before being reaped
+TASK_RETENTION_SECONDS = 3600
+
+# Admin token required for the /cleanup endpoint. If unset, /cleanup is disabled.
+ADMIN_TOKEN = os.environ.get('CLEANUP_TOKEN')
+
 
 class GenerationTask:
     """Represents a noise generation task"""
-    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='deep', audience='baby', texture='smooth'):
+    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='classic', audience='baby', texture='smooth', profile='standard'):
         self.task_id = task_id
         self.noise_type = noise_type
         self.duration_minutes = duration_minutes
@@ -36,6 +46,7 @@ class GenerationTask:
         self.brown_variant = brown_variant
         self.audience = audience
         self.texture = texture
+        self.profile = profile
         self.progress = 0
         self.status = 'pending'  # pending, generating, complete, error
         self.filename = None
@@ -51,6 +62,7 @@ class GenerationTask:
             'brown_variant': self.brown_variant,
             'audience': self.audience,
             'texture': self.texture,
+            'profile': self.profile,
             'progress': self.progress,
             'status': self.status,
             'filename': self.filename,
@@ -76,7 +88,8 @@ def generate_noise_worker(task_id):
         # Generate unique filename
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         prefix = 'baby' if task.audience == 'baby' else 'adult'
-        filename = f"{prefix}_{task.noise_type}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
+        profile_tag = f'_{task.profile}' if task.profile != 'standard' else ''
+        filename = f"{prefix}_{task.noise_type}{profile_tag}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
         filepath = os.path.join(OUTPUTS_DIR, filename)
 
         # Create engine and generate
@@ -90,7 +103,8 @@ def generate_noise_worker(task_id):
             seed=task.seed,
             brown_variant=task.brown_variant,
             audience=task.audience,
-            texture=task.texture
+            texture=task.texture,
+            profile=task.profile
         )
 
         engine.generate_and_save_optimized(filepath, progress_callback)
@@ -102,12 +116,14 @@ def generate_noise_worker(task_id):
                 tasks[task_id].progress = 100
                 tasks[task_id].filename = filename
 
-    except Exception as e:
+    except Exception:
         with tasks_lock:
             if task_id in tasks:
                 tasks[task_id].status = 'error'
-                tasks[task_id].error_message = str(e)
-        print(f"Error generating noise: {e}")
+                # Generic message to the client; full detail stays in the server log
+                tasks[task_id].error_message = 'Generation failed unexpectedly'
+        print(f"Error generating noise (task {task_id}):")
+        traceback.print_exc()
 
 
 @app.route('/')
@@ -143,10 +159,11 @@ def start_generation():
         except (ValueError, TypeError):
             return jsonify({'error': 'Invalid seed value'}), 400
 
-    # Handle brown variant
-    brown_variant = data.get('brown_variant', 'deep')
+    # Handle brown variant ('classic' default: audible on phone speakers;
+    # 'deep' is headphones-oriented)
+    brown_variant = data.get('brown_variant', 'classic')
     if brown_variant not in ['deep', 'classic']:
-        brown_variant = 'deep'
+        brown_variant = 'classic'
 
     # Handle audience mode
     audience = data.get('audience', 'baby')
@@ -158,11 +175,32 @@ def start_generation():
     if texture not in ['raw', 'smooth']:
         texture = 'smooth'
 
-    # Create task
-    task_id = str(uuid.uuid4())
-    task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant, audience, texture)
+    # Handle sound profile (white noise only)
+    profile = data.get('profile', 'standard')
+    if profile not in ['standard', 'classic', 'tinnitus']:
+        return jsonify({'error': "Invalid profile. Must be 'standard', 'classic' or 'tinnitus'"}), 400
+    if noise_type != 'white':
+        profile = 'standard'
 
+    # Reap finished tasks older than the retention window so the dict can't grow forever
     with tasks_lock:
+        now = datetime.now()
+        stale = [
+            tid for tid, t in tasks.items()
+            if t.status in ('complete', 'error')
+            and (now - t.created_at).total_seconds() > TASK_RETENTION_SECONDS
+        ]
+        for tid in stale:
+            del tasks[tid]
+
+        # Refuse new work when too many generations are already running
+        active = sum(1 for t in tasks.values() if t.status in ('pending', 'generating'))
+        if active >= MAX_CONCURRENT_GENERATIONS:
+            return jsonify({'error': 'Server is busy with another generation, try again later'}), 429
+
+        # Create task
+        task_id = str(uuid.uuid4())
+        task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant, audience, texture, profile)
         tasks[task_id] = task
 
     # Start background thread
@@ -239,12 +277,16 @@ def download_file(filename):
 
 @app.route('/cleanup', methods=['POST'])
 def cleanup_old_files():
-    """Clean up old generated files (admin endpoint)"""
+    """Clean up old generated files (admin endpoint, requires CLEANUP_TOKEN)"""
+    if not ADMIN_TOKEN or request.headers.get('X-Admin-Token') != ADMIN_TOKEN:
+        return jsonify({'error': 'Forbidden'}), 403
     # Remove files older than 1 hour
     cutoff = time.time() - 3600
     removed = 0
 
     for filename in os.listdir(OUTPUTS_DIR):
+        if filename.startswith('.'):
+            continue  # Keep dotfiles like .gitkeep
         filepath = os.path.join(OUTPUTS_DIR, filename)
         if os.path.isfile(filepath) and os.path.getmtime(filepath) < cutoff:
             try:
@@ -270,7 +312,10 @@ if __name__ == '__main__':
     print("Baby Noise Generator - Web Interface")
     print("=" * 60)
     print(f"Output directory: {OUTPUTS_DIR}")
+    print(f"Cleanup endpoint: {'enabled (token required)' if ADMIN_TOKEN else 'disabled (set CLEANUP_TOKEN to enable)'}")
     print("Starting Flask server...")
     print("Open http://127.0.0.1:5000 in your browser")
     print("=" * 60)
-    app.run(debug=True, threaded=True, port=5000)
+    # Debug mode is off by default; enable explicitly with FLASK_DEBUG=1
+    debug = os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes')
+    app.run(debug=debug, threaded=True, port=5000)

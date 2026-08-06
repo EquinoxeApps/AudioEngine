@@ -44,7 +44,9 @@ class LimiterConfig:
         self.lookahead_samples = int(self.lookahead_ms * self.sample_rate / 1000)
         self.attack_coeff = np.exp(-1 / (self.attack_ms * self.sample_rate / 1000))
         self.release_coeff = np.exp(-1 / (self.release_ms * self.sample_rate / 1000))
-        self.knee_start = 10 ** ((self.threshold_db - self.knee_db / 2) / 20)
+        # Soft knee of full knee_db width BELOW the threshold, so the ceiling
+        # is never exceeded: above knee_end (= threshold) full limiting applies
+        self.knee_start = 10 ** ((self.threshold_db - self.knee_db) / 20)
         self.knee_end = self.threshold_linear
 
 
@@ -87,20 +89,34 @@ class LookaheadLimiter:
         return output
 
     def _find_lookahead_peaks_vectorized(self, combined_buffer: np.ndarray, num_samples: int) -> np.ndarray:
-        """Vectorized forward-looking peak detection using scipy.ndimage.maximum_filter1d"""
-        # Take the absolute maximum across channels
-        abs_signal = np.abs(combined_buffer).max(axis=1) if combined_buffer.ndim > 1 else np.abs(combined_buffer)
+        """Vectorized forward-looking TRUE-PEAK detection.
 
-        # Use scipy's optimized maximum_filter1d for sliding window maximum
+        The buffer is oversampled 4x so intersample peaks are caught (BS.1770
+        style), then a sliding-window maximum in the oversampled domain gives
+        each output sample the true peak of the lookahead window ahead of it.
+        """
+        # Oversample each channel 4x to reveal intersample peaks
+        oversampled = signal.resample_poly(combined_buffer, 4, 1, axis=0)
+
+        # Take the absolute maximum across channels
+        abs_signal = np.abs(oversampled).max(axis=1) if oversampled.ndim > 1 else np.abs(oversampled)
+
+        # Sliding window maximum in the oversampled domain; same lookahead
+        # duration, so the window is 4x wider in samples.
         # origin parameter shifts the window to be forward-looking (true lookahead)
         # origin=-(L-1)//2 shifts window toward higher indices (future samples)
-        L = self.config.lookahead_samples
+        L = self.config.lookahead_samples * 4
         all_peaks = maximum_filter1d(abs_signal, size=L,
                                      origin=-(L - 1) // 2,
                                      mode='constant', cval=0.0)
 
+        # Reduce to base rate: each output sample gets the max of its 4
+        # oversampled positions (reshape trick requires a multiple of 4, and
+        # resample_poly guarantees 4x the input length)
+        base_peaks = all_peaks.reshape(-1, 4).max(axis=1)
+
         # Return only the peaks corresponding to the output samples
-        return all_peaks[:num_samples]
+        return base_peaks[:num_samples]
 
     def _calculate_gain_reduction_vectorized(self, peaks: np.ndarray) -> np.ndarray:
         """Vectorized gain reduction with soft knee"""
@@ -125,7 +141,7 @@ class LookaheadLimiter:
         return gains
 
     def _apply_envelope_vectorized(self, gain_reductions: np.ndarray) -> np.ndarray:
-        """Truly vectorized envelope smoothing using scipy.signal.lfilter"""
+        """Attack/release envelope smoothing via segment-wise vectorized IIR filtering"""
         # Initialize previous envelope if needed
         if not hasattr(self, 'prev_envelope'):
             self.prev_envelope = 1.0
@@ -155,8 +171,12 @@ class LookaheadLimiter:
 
             segment = gain_reductions[start_idx:end_idx]
 
-            # Determine if this segment is attack or release
-            if start_idx < len(is_attacking) and is_attacking[start_idx]:
+            # Attack when the envelope must FALL to reach this segment's target
+            # (fast, prevents overshoot); release when it can rise (smooth recovery).
+            # NOTE: comparing the target to the current envelope (prev_val), not
+            # to the previous target sample - a constant target below the envelope
+            # is still an attack condition.
+            if segment[0] < prev_val:
                 coeff = self.config.attack_coeff
             else:
                 coeff = self.config.release_coeff
@@ -204,8 +224,8 @@ class BabyNoiseEngineOptimized:
     CHUNK_DURATION = 1.0  # seconds
 
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
-                 peak_limit_dbfs=-1.5, target_lufs=-14.0, stereo_width=0.3, seed=None,
-                 brown_variant='deep', audience='baby', texture='smooth'):
+                 peak_limit_dbfs=-1.0, target_lufs=-14.0, stereo_width=0.3, seed=None,
+                 brown_variant='classic', audience='baby', texture='smooth', profile='standard'):
         # Validate inputs
         self._validate_inputs(noise_type, sample_rate, bit_depth)
 
@@ -216,6 +236,15 @@ class BabyNoiseEngineOptimized:
         if texture not in ('raw', 'smooth'):
             raise ValueError(f"Unsupported texture: {texture}. Must be 'raw' or 'smooth'")
         self.texture = texture
+
+        # Sound profile (white noise only): 'standard' = deep-but-not-muffled house
+        # sound, 'classic' = bright full-spectrum static, 'tinnitus' = broadband
+        # masking with mid-forward presence
+        if profile not in ('standard', 'classic', 'tinnitus'):
+            raise ValueError(f"Unsupported profile: {profile}. Must be 'standard', 'classic' or 'tinnitus'")
+        if noise_type.lower() != 'white' and profile != 'standard':
+            profile = 'standard'
+        self.profile = profile
 
         self.noise_type = noise_type.lower()
         self.duration_seconds = self._parse_duration(duration_str)
@@ -230,7 +259,9 @@ class BabyNoiseEngineOptimized:
         # Stereo width (0.0 = mono, 1.0 = full width)
         self.stereo_width = max(0.0, min(1.0, stereo_width))
 
-        # Brown noise variant: 'deep' (150Hz LPF, bassy) or 'classic' (1/f² integration)
+        # Brown noise variant: 'classic' (500Hz LPF, 1st-order - default; audible
+        # on phone/tablet speakers) or 'deep' (150Hz LPF, heavy bass - headphones
+        # recommended, nearly silent on small speakers that can't reproduce <300Hz)
         self.brown_variant = brown_variant if noise_type.lower() == 'brown' else None
 
         # Calculate total samples needed
@@ -275,7 +306,7 @@ class BabyNoiseEngineOptimized:
             knee_db=2.0
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
-        print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (sample-peak, not true-peak)")
+        print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (true-peak, 4x oversampled)")
         print(f"Stereo width: {int(self.stereo_width * 100)}% {'(mono)' if self.stereo_width == 0 else '(subtle)' if self.stereo_width <= 0.3 else '(wide)'}")
 
     def _validate_inputs(self, noise_type, sample_rate, bit_depth):
@@ -323,7 +354,8 @@ class BabyNoiseEngineOptimized:
                 # Original "windy" design - 150Hz LPF for deep bass character
                 self.brown_sos = butter(2, 150.0 / nyquist, btype='low', output='sos')
             else:  # 'classic'
-                # Classic 1/f² - gentler slope, more mid content
+                # Classic variant - 1st-order low-pass at 500Hz, gentler slope,
+                # more mid content than the 'deep' variant
                 self.brown_sos = butter(1, 500.0 / nyquist, btype='low', output='sos')
             # DC removal high-pass (same for both)
             self.brown_hp_sos = butter(4, 20.0 / nyquist, btype='high', output='sos')
@@ -357,36 +389,48 @@ class BabyNoiseEngineOptimized:
 
         # HF smoothing filter - reduces harshness in white/pink noise
         # Brown noise already has negligible HF content due to 150Hz LPF
-        if self.audience == 'adult':
-            # Adult mode: lighter HF warmth — remove digital harshness without changing noise color
+        # Tuning follows the market research "deep but not muffled" house sound:
+        # shelf roll-off starting in the 1-3kHz region, content retained up to
+        # ~8-10kHz for adults; the infant line is the deepest/warmest (womb-leaning)
+        if self.profile == 'classic':
+            # Bright broadband "static": no HF shaping at all
+            self.hf_smoothing_sos = None
+            self.hf_lpf_sos = None
+        elif self.profile == 'tinnitus':
+            # Broadband masking with mid-forward presence, full HF extension
+            self.hf_smoothing_sos = self._design_shelf_filter(
+                3000 / nyquist, gain_db=3.0, filter_type='high', S=0.7)
+            self.hf_lpf_sos = None
+        elif self.audience == 'adult':
+            # Adult line: warmth shaping with a gentle taper, not a brick wall
             if self.noise_type == 'white':
                 self.hf_smoothing_sos = self._design_shelf_filter(
-                    6000 / nyquist, gain_db=-3.0, filter_type='high', S=0.7)
-                self.hf_lpf_sos = None  # No LPF for adult white
+                    2500 / nyquist, gain_db=-6.0, filter_type='high', S=0.7)
+                self.hf_lpf_sos = butter(1, 10000 / nyquist, btype='low', output='sos')
             elif self.noise_type == 'pink':
                 self.hf_smoothing_sos = self._design_shelf_filter(
-                    8000 / nyquist, gain_db=-2.0, filter_type='high', S=0.8)
+                    2000 / nyquist, gain_db=-3.0, filter_type='high', S=0.8)
                 self.hf_lpf_sos = None
             else:  # brown
                 self.hf_smoothing_sos = None
                 self.hf_lpf_sos = None
         else:
-            # Baby mode: full HF shaping for infant safety
+            # Infant line: deepest, warmest, most heavily low-passed profile
             if self.noise_type == 'white':
                 # Stage 1: Warmth shaping (high shelf for color)
                 self.hf_smoothing_sos = self._design_shelf_filter(
-                    3000 / nyquist,
-                    gain_db=-8.0,
+                    1000 / nyquist,
+                    gain_db=-10.0,
                     filter_type='high',
                     S=0.5
                 )
-                # Stage 2: Acoustic ceiling (LPF) - eliminates "static tail" above 8kHz
+                # Stage 2: Acoustic ceiling (LPF) - eliminates remaining HF hiss
                 # 2nd-order Butterworth gives -12dB/octave rolloff
-                self.hf_lpf_sos = butter(2, 8000 / nyquist, btype='low', output='sos')
+                self.hf_lpf_sos = butter(2, 4000 / nyquist, btype='low', output='sos')
             elif self.noise_type == 'pink':
                 self.hf_smoothing_sos = self._design_shelf_filter(
-                    4000 / nyquist,
-                    gain_db=-4.0,
+                    1500 / nyquist,
+                    gain_db=-6.0,
                     filter_type='high',
                     S=0.7
                 )
@@ -509,7 +553,6 @@ class BabyNoiseEngineOptimized:
         self.lufs_state = {
             'k_weighted_power': [],
             'ungated_powers': [],
-            'momentary_powers': [],
             'total_samples': 0,
             'sample_buffer': np.zeros((lufs_buffer_size, self.channels), dtype=np.float64),
             'buffer_write_idx': 0,
@@ -721,8 +764,7 @@ class BabyNoiseEngineOptimized:
 
     def apply_infant_eq_stateful(self, audio):
         """Apply EQ with state preservation"""
-        audio_cpu = audio
-        filtered = audio_cpu.copy()
+        filtered = audio.copy()
 
         # Infant EQ: low shelf boost + peaking cut (baby mode only)
         if self.audience == 'baby':
@@ -803,6 +845,11 @@ class BabyNoiseEngineOptimized:
 
         Uses deterministic LFOs seeded from base_seed so dynamics are reproducible
         and consistent across the two-pass processing.
+
+        Amplitude breathing (Layer 1) is adult-only: the infant line is a
+        sleep-maintenance loop and must stay steady, since level modulation
+        risks micro-arousals. Spectral drift and stereo wander stay at their
+        gentle depths for both audiences.
         """
         if self.texture != 'smooth':
             return audio_chunk
@@ -814,18 +861,19 @@ class BabyNoiseEngineOptimized:
 
         output = audio_chunk.copy()
 
-        # ── Layer 1: Amplitude Breathing ──
+        # ── Layer 1: Amplitude Breathing (adult line only) ──
         # Slow random-ish volume swell, 2-3 dB peak-to-peak
         # Use sum of 3 sine waves at incommensurate frequencies for organic feel
-        breath = (
-            0.4 * np.sin(2 * np.pi * t / 8.3)   +  # ~8s period
-            0.35 * np.sin(2 * np.pi * t / 12.7)  +  # ~13s period
-            0.25 * np.sin(2 * np.pi * t / 21.1)     # ~21s period
-        )
-        # Scale to ±1.5 dB (total swing ~3 dB)
-        breath_db = breath * 1.5
-        breath_gain = 10 ** (breath_db / 20.0)
-        output = output * breath_gain[:, np.newaxis]
+        if self.audience != 'baby':
+            breath = (
+                0.4 * np.sin(2 * np.pi * t / 8.3)   +  # ~8s period
+                0.35 * np.sin(2 * np.pi * t / 12.7)  +  # ~13s period
+                0.25 * np.sin(2 * np.pi * t / 21.1)     # ~21s period
+            )
+            # Scale to ±1.5 dB (total swing ~3 dB)
+            breath_db = breath * 1.5
+            breath_gain = 10 ** (breath_db / 20.0)
+            output = output * breath_gain[:, np.newaxis]
 
         # ── Layer 2: Spectral Drift ──
         # Slowly modulate a very wide bandpass filter center frequency
@@ -863,6 +911,8 @@ class BabyNoiseEngineOptimized:
         if not hasattr(self, '_drift_sos_cache') or not hasattr(self, '_last_drift_freq') or abs(mod_freq - self._last_drift_freq) > 5.0:
             self._drift_sos_cache = self._design_peaking_filter(mod_freq / nyquist, gain_db=gain_db, Q=0.3)
             self._last_drift_freq = mod_freq
+            # New coefficients invalidate the old filter state - reset to avoid a discontinuity
+            self.filter_states.pop('spectral_drift', None)
         drift_sos = self._drift_sos_cache
 
         if 'spectral_drift' not in self.filter_states:
@@ -890,32 +940,8 @@ class BabyNoiseEngineOptimized:
 
         return output
 
-    def apply_compression_chunk(self, audio, threshold_db=-20, ratio=2):
-        """Apply compression to a chunk"""
-        threshold_linear = 10 ** (threshold_db / 20)
-        compressed = np.zeros_like(audio)
-
-        for ch in range(self.channels):
-            signal_ch = audio[:, ch]
-            envelope = np.abs(signal_ch)
-
-            gain = np.ones_like(envelope)
-            above_threshold = envelope > threshold_linear
-            gain[above_threshold] = (threshold_linear +
-                                   (envelope[above_threshold] - threshold_linear) / ratio) / envelope[above_threshold]
-
-            compressed[:, ch] = signal_ch * gain
-
-        return compressed
-
-    def apply_simple_limiting(self, audio):
-        """Apply peak limiting for chunks with professional lookahead limiter"""
-        audio_cpu = audio
-        limited = self.lookahead_limiter.process(audio_cpu)
-        return limited
-
     def _finalize_chunk(self, chunk_cpu: np.ndarray, chunk_idx: int) -> np.ndarray:
-        """Final stage: sample-peak limiting, optional 16-bit dither, clamp."""
+        """Final stage: true-peak limiting, optional 16-bit dither, clamp."""
         chunk_cpu = np.asarray(chunk_cpu, dtype=np.float32)
 
         if chunk_cpu.ndim == 1:
@@ -923,7 +949,7 @@ class BabyNoiseEngineOptimized:
         if chunk_cpu.shape[1] != self.channels:
             chunk_cpu = chunk_cpu[:, :self.channels]
 
-        # Sample-peak limiting AFTER gain normalization
+        # True-peak (4x oversampled) limiting AFTER gain normalization
         chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
 
         # Dither at 16-bit to decorrelate quantization distortion
@@ -942,8 +968,7 @@ class BabyNoiseEngineOptimized:
             mono = np.mean(audio, axis=1, keepdims=True)
             return np.tile(mono, (1, 2))
 
-        audio_cpu = audio
-        enhanced = np.zeros_like(audio_cpu)
+        enhanced = np.zeros_like(audio)
 
         # Left channel - apply first set of allpass filters
         if 'width_allpass_l' not in self.filter_states:
@@ -951,7 +976,7 @@ class BabyNoiseEngineOptimized:
             self.filter_states['width_allpass2_l'] = sosfilt_zi(self.width_allpass2_sos_l) * 0.0
 
         temp_l, self.filter_states['width_allpass_l'] = \
-            sosfilt(self.width_allpass_sos_l, audio_cpu[:, 0], zi=self.filter_states['width_allpass_l'])
+            sosfilt(self.width_allpass_sos_l, audio[:, 0], zi=self.filter_states['width_allpass_l'])
         enhanced[:, 0], self.filter_states['width_allpass2_l'] = \
             sosfilt(self.width_allpass2_sos_l, temp_l, zi=self.filter_states['width_allpass2_l'])
 
@@ -961,7 +986,7 @@ class BabyNoiseEngineOptimized:
             self.filter_states['width_allpass2_r'] = sosfilt_zi(self.width_allpass2_sos_r) * 0.0
 
         temp_r, self.filter_states['width_allpass_r'] = \
-            sosfilt(self.width_allpass_sos_r, audio_cpu[:, 1], zi=self.filter_states['width_allpass_r'])
+            sosfilt(self.width_allpass_sos_r, audio[:, 1], zi=self.filter_states['width_allpass_r'])
         enhanced[:, 1], self.filter_states['width_allpass2_r'] = \
             sosfilt(self.width_allpass2_sos_r, temp_r, zi=self.filter_states['width_allpass2_r'])
 
@@ -974,7 +999,7 @@ class BabyNoiseEngineOptimized:
             enhanced[:, 0] = mid + side
             enhanced[:, 1] = mid - side
 
-        mixed = audio_cpu * (1.0 - self.stereo_width * 0.3) + enhanced * (self.stereo_width * 0.3)
+        mixed = audio * (1.0 - self.stereo_width * 0.3) + enhanced * (self.stereo_width * 0.3)
         return mixed
 
     def update_lufs_measurement(self, audio_chunk):
@@ -1042,7 +1067,6 @@ class BabyNoiseEngineOptimized:
                 momentary_lufs = -0.691 + 10 * np.log10(total_power)
 
                 if momentary_lufs > -70:
-                    self.lufs_state['momentary_powers'].append(total_power)
                     self.lufs_state['k_weighted_power'].append(total_power)
 
             valid -= hop_samples
@@ -1078,6 +1102,23 @@ class BabyNoiseEngineOptimized:
 
         final_mean = np.mean(gated_powers)
         return -0.691 + 10 * np.log10(final_mean)
+
+    def _apply_fades(self, chunk: np.ndarray, chunk_idx: int, total_chunks: int) -> np.ndarray:
+        """Apply 5-second squared fade-in/out at file boundaries to prevent clicks.
+
+        Applied in BOTH passes so the pass-1 loudness measurement matches the
+        final output (matters for short durations)."""
+        if chunk_idx == 0:
+            fade_samples = min(int(5 * self.sample_rate), len(chunk))
+            fade_in = np.linspace(0, 1, fade_samples) ** 2
+            chunk[:fade_samples] *= fade_in[:, np.newaxis]
+
+        if chunk_idx == total_chunks - 1:
+            fade_samples = min(int(5 * self.sample_rate), len(chunk))
+            fade_out = np.linspace(1, 0, fade_samples) ** 2
+            chunk[-fade_samples:] *= fade_out[:, np.newaxis]
+
+        return chunk
 
     def generate_and_save_optimized(self, filename, progress_callback=None):
         """Generate and save audio using two-pass processing for accurate LUFS"""
@@ -1123,6 +1164,7 @@ class BabyNoiseEngineOptimized:
             chunk_size = chunk_end - chunk_start
 
             chunk = self._generate_noise_chunk(chunk_size)
+            chunk = self._apply_fades(chunk, chunk_idx, total_chunks)
             chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
 
             # Track peak for gain limiting
@@ -1152,7 +1194,11 @@ class BabyNoiseEngineOptimized:
         # PASS 2: Generation - Regenerate with exact gain and write to file
         # ================================================================
         print("Pass 2: Generating final audio...")
-        self.reset_for_pass(1)  # Same seed = same noise
+        # Intentionally the SAME pass number as pass 1: reset_for_pass() derives
+        # the RNG seed from it, so this reproduces pass 1's noise bit-for-bit.
+        # Do NOT change to reset_for_pass(2) - the gain calculated in pass 1 is
+        # only valid if pass 2 generates identical audio.
+        self.reset_for_pass(1)
 
         subtype_map = {16: 'PCM_16', 24: 'PCM_24'}
         subtype = subtype_map[self.bit_depth]
@@ -1166,19 +1212,9 @@ class BabyNoiseEngineOptimized:
                 chunk_size = chunk_end - chunk_start
 
                 chunk = self._generate_noise_chunk(chunk_size)
+                chunk = self._apply_fades(chunk, chunk_idx, total_chunks)
                 chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
                 chunk = chunk * gain_linear
-
-                # Apply fades
-                if chunk_idx == 0:
-                    fade_samples = min(int(5 * self.sample_rate), len(chunk))
-                    fade_in = np.linspace(0, 1, fade_samples) ** 2
-                    chunk[:fade_samples] *= fade_in[:, np.newaxis]
-
-                if chunk_idx == total_chunks - 1:
-                    fade_samples = min(int(5 * self.sample_rate), chunk_size)
-                    fade_out = np.linspace(1, 0, fade_samples) ** 2
-                    chunk[-fade_samples:] *= fade_out[:, np.newaxis]
 
                 chunk_cpu = self._finalize_chunk(chunk, chunk_idx)
                 f.write(chunk_cpu)
@@ -1205,7 +1241,7 @@ class BabyNoiseEngineOptimized:
             audio_file['ARTIST'] = 'Baby Noise Engine (Optimized)'
             audio_file['DATE'] = str(datetime.now().year)
             audio_file['GENRE'] = 'Ambient'
-            audio_file['COMMENT'] = f'Duration: {self.duration_seconds/60:.1f} min, LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBFS, Type: {self.noise_type}, Audience: {self.audience}, Texture: {self.texture}'
+            audio_file['COMMENT'] = f'Duration: {self.duration_seconds/60:.1f} min, LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBTP, Type: {self.noise_type}, Audience: {self.audience}, Texture: {self.texture}, Profile: {self.profile}'
             audio_file['ENCODER'] = 'Baby Noise Engine Optimized v2.3'
             audio_file.save()
             print("Metadata embedded successfully!")
@@ -1220,7 +1256,8 @@ class BabyNoiseEngineOptimized:
 
 
 def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
-                   stereo_width=0.3, brown_variant='deep', audience='baby', texture='smooth'):
+                   stereo_width=0.3, brown_variant='classic', audience='baby', texture='smooth',
+                   profile='standard'):
     """Main function to generate noise using optimized engine"""
 
     def progress_callback(stage, percent):
@@ -1234,7 +1271,8 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
             stereo_width=stereo_width,
             brown_variant=brown_variant,
             audience=audience,
-            texture=texture
+            texture=texture,
+            profile=profile
         )
 
         prefix = 'baby' if audience == 'baby' else 'adult'
@@ -1258,14 +1296,21 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
 if __name__ == "__main__":
     import sys
 
-    # Parse brown variant from args
-    brown_variant = 'classic' if '--brown-classic' in sys.argv else 'deep'
+    # Parse brown variant ('classic' is the default; 'deep' is a headphone-oriented opt-in)
+    brown_variant = 'deep' if '--brown-deep' in sys.argv else 'classic'
 
     # Parse audience mode
     audience = 'adult' if '--adult' in sys.argv else 'baby'
 
     # Parse texture mode
     texture = 'raw' if '--raw' in sys.argv else 'smooth'
+
+    # Parse sound profile (white noise only)
+    profile = 'standard'
+    if '--profile' in sys.argv:
+        idx = sys.argv.index('--profile')
+        if idx + 1 < len(sys.argv):
+            profile = sys.argv[idx + 1]
 
     # Parse noise type
     noise_type = 'pink'  # default
@@ -1276,6 +1321,7 @@ if __name__ == "__main__":
 
     # Generate 30 minutes of noise with progress
     output_file = main_optimized(noise_type=noise_type, duration='30 mins', show_progress=True,
-                                 brown_variant=brown_variant, audience=audience, texture=texture)
+                                 brown_variant=brown_variant, audience=audience, texture=texture,
+                                 profile=profile)
     if output_file:
         print(f"\nOptimized generation complete! Output: {output_file}")

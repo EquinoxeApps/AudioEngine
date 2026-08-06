@@ -19,18 +19,21 @@ The application consists of two main components:
 ### White Noise
 - Equal intensity across all frequencies
 - Classic "static" sound
-- Processing: High-frequency smoothing (-8dB shelf at 3kHz) + 8kHz low-pass filter to remove harshness
+- Processing depends on the selected **sound profile** (white noise only):
+  - **Standard** (default): "deep but not muffled" house sound — high-shelf roll-off starting in the 1–3kHz region with a gentle low-pass taper (content retained up to ~8–10kHz for adults; deeper/warmer for the infant line)
+  - **Classic**: bright, full-spectrum static — no HF shaping at all
+  - **Tinnitus**: broadband masking with mid-forward presence (+3dB high shelf at 3kHz), full HF extension
 
 ### Pink Noise
 - Deeper, more balanced sound (1/f power spectrum)
 - Softer than white noise, sounds more natural
-- Processing: Gentle high-frequency shelf (-4dB at 4kHz)
+- Processing: Gentle high-frequency shelf (-3dB at 2kHz adult / -6dB at 1.5kHz infant)
 - Generated using Kellet-style IIR pinking filter
 
 ### Brown Noise
 Two variants available:
-- **Deep**: Heavy bass rumble (150Hz low-pass), like distant thunder
-- **Classic**: Balanced warmth (500Hz cutoff), like ocean waves
+- **Classic** (default): Balanced warmth (500Hz low-pass, 1st-order), like ocean waves. Retains enough mid content to stay audible on phone/tablet speakers, which can't reproduce much below ~200–300Hz
+- **Deep**: Heavy bass rumble (150Hz low-pass), like distant thunder. Headphones recommended — nearly silent on small speakers
 - Both variants include DC removal (20Hz high-pass) for speaker safety
 
 ## Technical Specifications
@@ -47,14 +50,15 @@ Two variants available:
 2. **Infant EQ**: +3dB low shelf at 200Hz, -3dB peaking cut at 3.5kHz
 3. **HF Smoothing**: Type-specific high-frequency taming
 4. **Stereo Width Enhancement**: Allpass filter decorrelation with M/S processing
-5. **LUFS Normalization**: Two-pass BS.1770-4 compliant loudness targeting (-14 LUFS)
-6. **Peak Limiting**: Professional lookahead limiter with soft knee
-7. **Fade In/Out**: 5-second squared fades to prevent clicks
+5. **Organic Dynamics** (smooth texture only): gentle spectral drift and stereo wander; slow amplitude breathing (±1.5dB) on the adult line only — the infant line stays steady to avoid micro-arousals
+6. **LUFS Normalization**: Two-pass BS.1770-4 compliant loudness targeting (-14 LUFS)
+7. **Peak Limiting**: True-peak lookahead limiter (4x oversampled peak detection) with soft knee
+8. **Fade In/Out**: 5-second squared fades to prevent clicks
 
 ### Loudness Standards
 - **Target LUFS**: -14 (YouTube/streaming optimized)
-- **Peak Limit**: -1.5 dBFS (prevents clipping on any playback system)
-- **Limiter**: 5ms lookahead, 0.5ms attack, 50ms release, 2dB soft knee
+- **Peak Limit**: -1.0 dBTP true peak (YouTube reference; prevents clipping on any playback system)
+- **Limiter**: 5ms lookahead, 0.5ms attack, 50ms release, 2dB soft knee (fully below threshold)
 
 ## Web Application Features
 
@@ -66,6 +70,8 @@ Two variants available:
 ### Controls
 - **Noise Type Selection**: Visual cards for white, pink, and brown
 - **Brown Variant Toggle**: Deep or Classic (shown only when brown selected)
+- **Sound Profile Toggle**: Standard, Classic, or Tinnitus (shown only when white selected)
+- **Infant Safety Note**: Volume/distance guidance shown when Baby mode is selected
 - **Duration Slider**: 1-720 minutes with quick-select buttons
 - **Seed Input**: For reproducible generation (same seed = identical output)
 
@@ -76,8 +82,14 @@ Two variants available:
 
 ### File Management
 - Generated files stored in `outputs/` directory
-- Automatic cleanup endpoint for files older than 1 hour
+- Cleanup endpoint (`POST /cleanup`) removes files older than 1 hour — requires the `X-Admin-Token` header matching the `CLEANUP_TOKEN` environment variable (disabled if unset)
 - Secure download with path traversal protection
+- At most 2 generations run concurrently; extra requests get HTTP 429
+- Finished tasks are automatically reaped after 1 hour
+
+### Configuration
+- `FLASK_DEBUG=1` enables Flask debug mode (off by default; never use in production)
+- `CLEANUP_TOKEN` sets the admin token for the `/cleanup` endpoint
 
 ## Architecture
 
@@ -107,8 +119,11 @@ All filters use proper DSP cookbook implementations:
 python app.py
 # Generates 30 minutes of pink noise by default
 
-python app.py --brown-classic
-# Use classic brown noise variant
+python app.py --brown-deep
+# Use the deep brown noise variant (headphones recommended; default is 'classic')
+
+python app.py --noise white --adult --profile tinnitus
+# White noise with the tinnitus-masking profile ('standard', 'classic', 'tinnitus')
 ```
 
 ### Web Interface
@@ -128,7 +143,8 @@ engine = BabyNoiseEngineOptimized(
     bit_depth=24,
     stereo_width=0.3,       # 0.0 = mono, 1.0 = full width
     seed=12345,             # Optional: for reproducibility
-    brown_variant='deep'    # 'deep' or 'classic' (brown only)
+    brown_variant='classic',  # 'classic' (default) or 'deep' - headphones only (brown only)
+    profile='standard'      # 'standard', 'classic' or 'tinnitus' (white only)
 )
 
 engine.generate_and_save_optimized('output.flac', progress_callback)
