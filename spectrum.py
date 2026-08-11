@@ -75,11 +75,10 @@ class SpectrumSpec:
         if self.lowpass_knee_hz is not None:
             if not (2 <= int(self.lowpass_order) <= 8):
                 raise ValueError(f"lowpass_order must be 2-8, got {self.lowpass_order}")
-        if not (1.0 <= self.hp_hz <= 100.0):
+        if not (0.0 <= self.hp_hz <= 100.0):
             raise ValueError(f"hp_hz out of range: {self.hp_hz}")
 
-    def gain_db(self, freqs, sample_rate=48000):
-        """Magnitude response in dB at the given frequencies (0 dB @ 1 kHz)."""
+    def _unnanchored_db(self, freqs, sample_rate):
         freqs = np.asarray(freqs, dtype=np.float64)
         f = np.maximum(freqs, 1e-6)
 
@@ -104,9 +103,12 @@ class SpectrumSpec:
         for boost in self.band_boosts:
             f0, boost_db, q = boost
             gain = gain + peaking_response_db(freqs, f0, boost_db, q, sample_rate)
+        return gain
 
-        # Anchor to 0 dB at the reference frequency
-        anchor = np.interp(np.log10(_REFERENCE_HZ), np.log10(f), gain)
+    def gain_db(self, freqs, sample_rate=48000):
+        """Magnitude response in dB at the given frequencies (0 dB @ 1 kHz)."""
+        gain = self._unnanchored_db(freqs, sample_rate)
+        anchor = float(self._unnanchored_db(np.array([_REFERENCE_HZ]), sample_rate)[0])
         return gain - anchor
 
 
@@ -164,8 +166,10 @@ def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ):
     # Combined knot list: anchors keep their levels; floored bands act only as
     # ceilings at their own frequency (knot level = min(cap, anchor shape)).
     knots = {c: l for c, l in anchors}
+    cap_knots = {}
     for c, l in caps:
-        knots[c] = min(l, float(np.interp(np.log10(c), a_f, a_l)))
+        cap_knots[c] = min(l, float(np.interp(np.log10(c), a_f, a_l)))
+        knots[c] = cap_knots[c]
     k_c = sorted(knots)
     k_f = np.log10(k_c)
     k_l = np.array([knots[c] for c in k_c])
@@ -176,6 +180,17 @@ def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ):
     grid_y = np.interp(grid_x, k_f, k_l)
     grid_y = _smooth_log_domain(grid_x, grid_y,
                                 width_bins=max(3, int(1200 / (np.log10(24000 / 5.0) * 12))))
+    if cap_knots:
+        # Re-enforce the ceilings after smoothing (smoothing can overshoot).
+        # The ceiling leads in from the last knot before the first cap so it
+        # is continuous, and sits 1 dB below the cap so grid interpolation at
+        # the corner stays under it.
+        cf_list = sorted(cap_knots)
+        prev = [c for c in k_c if c < cf_list[0]]
+        cf = ([np.log10(prev[-1])] if prev else []) + [np.log10(c) for c in cf_list]
+        cl = ([knots[prev[-1]]] if prev else []) + [cap_knots[c] - 1.0 for c in cf_list]
+        ceiling = np.interp(grid_x, cf, cl, left=np.inf, right=cl[-1])
+        grid_y = np.minimum(grid_y, ceiling)
     # Convert band-integrated levels to a PSD (per-Hz) response: third-octave
     # band power = PSD + 10*log10(bandwidth), and bandwidth ~ f, so the filter
     # response must be the band curve minus 10*log10(f) (a -3 dB/oct tilt).
