@@ -50,3 +50,7 @@ instance/
 
 # Logs
 *.log
+
+# Baseline renders are regenerable via capture_baselines.py
+baselines/*.flac
+outputs/verify_*.flac

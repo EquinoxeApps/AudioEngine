@@ -1,0 +1,200 @@
+[
+  {
+    "file": "C:\\Users\\alexa\\Documents\\GitHub\\AudioEngine\\baselines\\baseline_white_adult_classic.flac",
+    "analyzed_at": "2026-08-11T19:08:34+00:00",
+    "format": {
+      "duration_s": 300.005,
+      "analyzed_window_s": 300.0,
+      "window_start_s": 0.0,
+      "window_truncated": false,
+      "sample_rate_hz": 48000,
+      "channels": 2
+    },
+    "levels": {
+      "rms_dbfs_per_channel": [
+        -19.96,
+        -20.12
+      ],
+      "peak_dbfs_per_channel": [
+        -4.12,
+        -4.63
+      ],
+      "crest_factor_db_per_channel": [
+        15.84,
+        15.49
+      ]
+    },
+    "loudness": {
+      "lufs_integrated": -13.96
+    },
+    "stereo_correlation": {
+      "broadband": 0.0,
+      "low": 0.001,
+      "mid": -0.001,
+      "high": 0.001
+    },
+    "spectral": {
+      "slope_db_per_octave": -0.187,
+      "fit_r_squared": 0.2263,
+      "fit_residual_db": 0.861,
+      "fit_range_hz": [
+        42.0,
+        15245.3
+      ],
+      "rolloff_knee_hz": null,
+      "psd_level_1khz_db": -61.52,
+      "centroid_hz": 7399.0,
+      "rolloff_85_hz": 13277.3,
+      "rolloff_95_hz": 16904.3,
+      "noise_type": "white",
+      "channel_slopes_db_per_octave": [
+        -0.165,
+        -0.21
+      ]
+    },
+    "third_octave_bands": [
+      {
+        "center_hz": 20,
+        "level_dbfs": -54.15
+      },
+      {
+        "center_hz": 25,
+        "level_dbfs": -53.36
+      },
+      {
+        "center_hz": 31.5,
+        "level_dbfs": -52.27
+      },
+      {
+        "center_hz": 40,
+        "level_dbfs": -51.33
+      },
+      {
+        "center_hz": 50,
+        "level_dbfs": -50.23
+      },
+      {
+        "center_hz": 63,
+        "level_dbfs": -49.27
+      },
+      {
+        "center_hz": 80,
+        "level_dbfs": -48.36
+      },
+      {
+        "center_hz": 100,
+        "level_dbfs": -47.38
+      },
+      {
+        "center_hz": 125,
+        "level_dbfs": -46.36
+      },
+      {
+        "center_hz": 160,
+        "level_dbfs": -45.35
+      },
+      {
+        "center_hz": 200,
+        "level_dbfs": -44.5
+      },
+      {
+        "center_hz": 250,
+        "level_dbfs": -43.69
+      },
+      {
+        "center_hz": 315,
+        "level_dbfs": -42.89
+      },
+      {
+        "center_hz": 400,
+        "level_dbfs": -42.11
+      },
+      {
+        "center_hz": 500,
+        "level_dbfs": -41.37
+      },
+      {
+        "center_hz": 630,
+        "level_dbfs": -40.39
+      },
+      {
+        "center_hz": 800,
+        "level_dbfs": -38.94
+      },
+      {
+        "center_hz": 1000,
+        "level_dbfs": -37.34
+      },
+      {
+        "center_hz": 1250,
+        "level_dbfs": -35.81
+      },
+      {
+        "center_hz": 1600,
+        "level_dbfs": -34.47
+      },
+      {
+        "center_hz": 2000,
+        "level_dbfs": -33.66
+      },
+      {
+        "center_hz": 2500,
+        "level_dbfs": -33.11
+      },
+      {
+        "center_hz": 3150,
+        "level_dbfs": -32.49
+      },
+      {
+        "center_hz": 4000,
+        "level_dbfs": -31.67
+      },
+      {
+        "center_hz": 5000,
+        "level_dbfs": -30.76
+      },
+      {
+        "center_hz": 6300,
+        "level_dbfs": -29.92
+      },
+      {
+        "center_hz": 8000,
+        "level_dbfs": -29.33
+      },
+      {
+        "center_hz": 10000,
+        "level_dbfs": -29.12
+      },
+      {
+        "center_hz": 12500,
+        "level_dbfs": -29.34
+      },
+      {
+        "center_hz": 16000,
+        "level_dbfs": -30.62
+      },
+      {
+        "center_hz": 20000,
+        "level_dbfs": -34.68
+      }
+    ],
+    "loop": {
+      "loop_detected": false,
+      "loop_length_s": null,
+      "loop_confidence": null
+    },
+    "stationarity": {
+      "window_s": 10.0,
+      "rms_min_rel_db": -0.44,
+      "rms_max_rel_db": 0.46,
+      "rms_spread_db": 0.89,
+      "level_trend_db": -0.08
+    },
+    "welch": {
+      "nperseg": 8192,
+      "band_nperseg": 65536,
+      "window": "hann",
+      "overlap": "50%"
+    }
+  }
+]

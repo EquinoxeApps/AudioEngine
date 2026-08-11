@@ -1,0 +1,200 @@
+[
+  {
+    "file": "C:\\Users\\alexa\\Documents\\GitHub\\AudioEngine\\baselines\\baseline_brown_deep_baby.flac",
+    "analyzed_at": "2026-08-11T19:06:44+00:00",
+    "format": {
+      "duration_s": 300.005,
+      "analyzed_window_s": 300.0,
+      "window_start_s": 0.0,
+      "window_truncated": false,
+      "sample_rate_hz": 48000,
+      "channels": 2
+    },
+    "levels": {
+      "rms_dbfs_per_channel": [
+        -12.7,
+        -12.72
+      ],
+      "peak_dbfs_per_channel": [
+        -1.01,
+        -1.01
+      ],
+      "crest_factor_db_per_channel": [
+        11.69,
+        11.72
+      ]
+    },
+    "loudness": {
+      "lufs_integrated": -18.77
+    },
+    "stereo_correlation": {
+      "broadband": 0.546,
+      "low": 0.544,
+      "mid": 0.55,
+      "high": 0.541
+    },
+    "spectral": {
+      "slope_db_per_octave": -11.593,
+      "fit_r_squared": 0.9928,
+      "fit_residual_db": 1.579,
+      "fit_range_hz": [
+        42.0,
+        1757.5
+      ],
+      "rolloff_knee_hz": 2304.6,
+      "psd_level_1khz_db": -83.51,
+      "centroid_hz": 48.2,
+      "rolloff_85_hz": 70.3,
+      "rolloff_95_hz": 111.3,
+      "noise_type": "unknown",
+      "channel_slopes_db_per_octave": [
+        -11.506,
+        -11.676
+      ]
+    },
+    "third_octave_bands": [
+      {
+        "center_hz": 20,
+        "level_dbfs": -22.48
+      },
+      {
+        "center_hz": 25,
+        "level_dbfs": -22.89
+      },
+      {
+        "center_hz": 31.5,
+        "level_dbfs": -23.56
+      },
+      {
+        "center_hz": 40,
+        "level_dbfs": -24.43
+      },
+      {
+        "center_hz": 50,
+        "level_dbfs": -25.49
+      },
+      {
+        "center_hz": 63,
+        "level_dbfs": -26.83
+      },
+      {
+        "center_hz": 80,
+        "level_dbfs": -28.33
+      },
+      {
+        "center_hz": 100,
+        "level_dbfs": -29.96
+      },
+      {
+        "center_hz": 125,
+        "level_dbfs": -32.12
+      },
+      {
+        "center_hz": 160,
+        "level_dbfs": -34.86
+      },
+      {
+        "center_hz": 200,
+        "level_dbfs": -37.84
+      },
+      {
+        "center_hz": 250,
+        "level_dbfs": -41.04
+      },
+      {
+        "center_hz": 315,
+        "level_dbfs": -44.45
+      },
+      {
+        "center_hz": 400,
+        "level_dbfs": -48.03
+      },
+      {
+        "center_hz": 500,
+        "level_dbfs": -51.35
+      },
+      {
+        "center_hz": 630,
+        "level_dbfs": -54.67
+      },
+      {
+        "center_hz": 800,
+        "level_dbfs": -57.69
+      },
+      {
+        "center_hz": 1000,
+        "level_dbfs": -60.39
+      },
+      {
+        "center_hz": 1250,
+        "level_dbfs": -63.25
+      },
+      {
+        "center_hz": 1600,
+        "level_dbfs": -66.95
+      },
+      {
+        "center_hz": 2000,
+        "level_dbfs": -70.84
+      },
+      {
+        "center_hz": 2500,
+        "level_dbfs": -75.18
+      },
+      {
+        "center_hz": 3150,
+        "level_dbfs": -79.71
+      },
+      {
+        "center_hz": 4000,
+        "level_dbfs": -84.2
+      },
+      {
+        "center_hz": 5000,
+        "level_dbfs": -88.44
+      },
+      {
+        "center_hz": 6300,
+        "level_dbfs": -93.39
+      },
+      {
+        "center_hz": 8000,
+        "level_dbfs": -98.65
+      },
+      {
+        "center_hz": 10000,
+        "level_dbfs": -102.04
+      },
+      {
+        "center_hz": 12500,
+        "level_dbfs": -103.45
+      },
+      {
+        "center_hz": 16000,
+        "level_dbfs": -103.94
+      },
+      {
+        "center_hz": 20000,
+        "level_dbfs": -103.89
+      }
+    ],
+    "loop": {
+      "loop_detected": false,
+      "loop_length_s": null,
+      "loop_confidence": null
+    },
+    "stationarity": {
+      "window_s": 10.0,
+      "rms_min_rel_db": -0.23,
+      "rms_max_rel_db": 0.29,
+      "rms_spread_db": 0.52,
+      "level_trend_db": 0.15
+    },
+    "welch": {
+      "nperseg": 8192,
+      "band_nperseg": 65536,
+      "window": "hann",
+      "overlap": "50%"
+    }
+  }
+]

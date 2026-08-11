@@ -38,7 +38,7 @@ ADMIN_TOKEN = os.environ.get('CLEANUP_TOKEN')
 
 class GenerationTask:
     """Represents a noise generation task"""
-    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='classic', audience='baby', texture='smooth', profile='standard'):
+    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='classic', audience='baby', texture='smooth', profile='standard', preset=None, correlation=None):
         self.task_id = task_id
         self.noise_type = noise_type
         self.duration_minutes = duration_minutes
@@ -47,6 +47,8 @@ class GenerationTask:
         self.audience = audience
         self.texture = texture
         self.profile = profile
+        self.preset = preset
+        self.correlation = correlation
         self.progress = 0
         self.status = 'pending'  # pending, generating, complete, error
         self.filename = None
@@ -63,6 +65,8 @@ class GenerationTask:
             'audience': self.audience,
             'texture': self.texture,
             'profile': self.profile,
+            'preset': self.preset,
+            'correlation': self.correlation,
             'progress': self.progress,
             'status': self.status,
             'filename': self.filename,
@@ -89,7 +93,8 @@ def generate_noise_worker(task_id):
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         prefix = 'baby' if task.audience == 'baby' else 'adult'
         profile_tag = f'_{task.profile}' if task.profile != 'standard' else ''
-        filename = f"{prefix}_{task.noise_type}{profile_tag}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
+        preset_tag = f'_{task.preset}' if task.preset else ''
+        filename = f"{prefix}_{task.noise_type}{preset_tag}{profile_tag}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
         filepath = os.path.join(OUTPUTS_DIR, filename)
 
         # Create engine and generate
@@ -99,12 +104,13 @@ def generate_noise_worker(task_id):
             duration_str=duration_str,
             sample_rate=48000,
             bit_depth=24,
-            stereo_width=0.5,
             seed=task.seed,
             brown_variant=task.brown_variant,
             audience=task.audience,
             texture=task.texture,
-            profile=task.profile
+            profile=task.profile,
+            preset=task.preset,
+            correlation=task.correlation
         )
 
         engine.generate_and_save_optimized(filepath, progress_callback)

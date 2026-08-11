@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """
-Baby Noise Generator - Optimized Audio Engine for YouTube Content
-Memory-efficient and performance-optimized implementation with DSP fixes
-Generates high-quality white, pink, or brown noise optimized for babies
+AudioEngine - parametric, analysis-driven noise synthesis engine.
+
+Spectral shaping is built around SpectrumSpec / measured gain curves (see
+spectrum.py) applied by a streaming overlap-save FFT shaper with
+correlation-controlled stereo blending. The downstream chain is unchanged:
+two-pass BS.1770-4 LUFS targeting, 4x-oversampled true-peak limiting and
+squared 5 s fades. 48 kHz / 24-bit stereo FLAC, deterministic per seed.
 """
 
 import numpy as np
 import soundfile as sf
 import scipy.signal as signal
-from scipy.signal import butter, sosfilt, sosfilt_zi, lfilter_zi
+from scipy.signal import lfilter_zi
 from scipy.ndimage import maximum_filter1d
 from dataclasses import dataclass
 import hashlib
+import json
 import os
 from datetime import datetime
+
+from spectrum import (SpectrumSpec, SpectralProcessor, curve_from_bands,
+                      curve_fingerprint, load_corrections, apply_stored_correction)
+from legacy_curves import LEGACY_CURVES
+
+CORRECTIONS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'corrections.json')
 
 
 def stable_seed(s: str) -> int:
@@ -210,8 +221,26 @@ class LookaheadLimiter:
         return self.config.lookahead_samples
 
 
+# Map legacy (noise_type, audience, profile, brown_variant) configs onto the
+# measured pre-refactor curves in legacy_curves.py
+def _legacy_curve_key(noise_type, audience, profile, brown_variant):
+    if noise_type == 'white':
+        return f'white_{audience}_{profile}'
+    if noise_type == 'pink':
+        return f'pink_{audience}'
+    return f'brown_{brown_variant}_{audience}'
+
+
 class BabyNoiseEngineOptimized:
-    """Optimized audio engine for generating baby-optimized noise"""
+    """Audio engine for generating parametric / matched / legacy noise.
+
+    Modes (first match wins):
+      match_target: reproduce a measured analyzer result (see match.py)
+      preset:       named preset from presets.py (SpectrumSpec + LUFS + corr)
+      spec:         explicit SpectrumSpec (parametric mode)
+      legacy:       noise_type/audience/profile/brown_variant mapped onto the
+                    measured pre-refactor curves (default behavior)
+    """
 
     # Class constants
     SUPPORTED_SAMPLE_RATES = [44100, 48000, 88200, 96000, 192000]
@@ -224,57 +253,127 @@ class BabyNoiseEngineOptimized:
     CHUNK_DURATION = 1.0  # seconds
 
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
-                 peak_limit_dbfs=-1.0, target_lufs=-14.0, stereo_width=0.3, seed=None,
-                 brown_variant='classic', audience='baby', texture='smooth', profile='standard'):
-        # Validate inputs
-        self._validate_inputs(noise_type, sample_rate, bit_depth)
+                 peak_limit_dbfs=-1.0, target_lufs=None, stereo_width=None, seed=None,
+                 brown_variant='classic', audience='baby', texture=None, profile='standard',
+                 spec=None, preset=None, match_target=None, correlation=None,
+                 correlation_bands=None):
+        if sample_rate not in self.SUPPORTED_SAMPLE_RATES:
+            raise ValueError(f"Unsupported sample rate: {sample_rate}")
+        if bit_depth not in self.SUPPORTED_BIT_DEPTHS:
+            raise ValueError(f"Unsupported bit depth: {bit_depth}")
 
         if audience not in ('baby', 'adult'):
             raise ValueError(f"Unsupported audience: {audience}. Must be 'baby' or 'adult'")
         self.audience = audience
 
-        if texture not in ('raw', 'smooth'):
-            raise ValueError(f"Unsupported texture: {texture}. Must be 'raw' or 'smooth'")
-        self.texture = texture
-
-        # Sound profile (white noise only): 'standard' = deep-but-not-muffled house
-        # sound, 'classic' = bright full-spectrum static, 'tinnitus' = broadband
-        # masking with mid-forward presence
         if profile not in ('standard', 'classic', 'tinnitus'):
             raise ValueError(f"Unsupported profile: {profile}. Must be 'standard', 'classic' or 'tinnitus'")
-        if noise_type.lower() != 'white' and profile != 'standard':
-            profile = 'standard'
-        self.profile = profile
+        self.profile = profile if noise_type.lower() == 'white' else 'standard'
 
         self.noise_type = noise_type.lower()
         self.duration_seconds = self._parse_duration(duration_str)
         self.sample_rate = sample_rate
         self.bit_depth = bit_depth
         self.channels = 2  # Stereo
-
-        # Loudness targets (YouTube/streaming optimized)
-        self.target_lufs = target_lufs
         self.peak_limit_dbfs = peak_limit_dbfs
-
-        # Stereo width (0.0 = mono, 1.0 = full width)
-        self.stereo_width = max(0.0, min(1.0, stereo_width))
-
-        # Brown noise variant: 'classic' (500Hz LPF, 1st-order - default; audible
-        # on phone/tablet speakers) or 'deep' (150Hz LPF, heavy bass - headphones
-        # recommended, nearly silent on small speakers that can't reproduce <300Hz)
         self.brown_variant = brown_variant if noise_type.lower() == 'brown' else None
 
-        # Calculate total samples needed
-        self.total_samples = int(self.duration_seconds * self.sample_rate)
+        # --- Resolve the spectral target and stereo correlation ------------
+        # correlation: target interchannel rho in [-1, 1]. The legacy
+        # stereo_width scalar maps linearly: width 0 -> rho 1, width 1 -> rho 0.
+        self.mode = 'legacy'
+        lufs_default = -14.0
+        corr = correlation
+        corr_bands = correlation_bands
 
-        # Chunk size for processing
+        if match_target is not None:
+            self.mode = 'match'
+            gain_fn = match_target.curve_fn
+            lufs_default = match_target.lufs
+            if corr is None:
+                corr = match_target.correlation
+            if corr_bands is None:
+                corr_bands = match_target.correlation_bands
+            self.match_name = match_target.name
+            texture = texture if texture is not None else 'raw'
+        elif preset is not None:
+            from presets import PRESETS
+            if preset not in PRESETS:
+                raise ValueError(f"Unknown preset: {preset}. "
+                                 f"Available: {', '.join(sorted(PRESETS))}")
+            self.mode = 'preset'
+            p = PRESETS[preset]
+            self.preset_id = preset
+            gain_fn = p['spec'].gain_db
+            lufs_default = p['lufs']
+            if corr is None:
+                corr = p.get('correlation', 0.0)
+            if corr_bands is None:
+                corr_bands = p.get('correlation_bands')
+            texture = texture if texture is not None else p.get('texture', 'raw')
+        elif spec is not None:
+            self.mode = 'spec'
+            gain_fn = spec.gain_db
+            if corr is None:
+                corr = 0.0
+            texture = texture if texture is not None else 'raw'
+        else:
+            # Legacy mode: reproduce the pre-refactor engine's measured curves
+            if self.noise_type not in self.SUPPORTED_NOISE_TYPES:
+                raise ValueError(f"Unsupported noise type: {noise_type}")
+            key = _legacy_curve_key(self.noise_type, self.audience, self.profile,
+                                    self.brown_variant or 'classic')
+            entry = LEGACY_CURVES[key]
+            self.legacy_key = key
+            gain_fn = curve_from_bands(entry['bands'])
+            if corr is None and corr_bands is None and stereo_width is None:
+                # No explicit stereo control: use the measured legacy correlation
+                _, lo, mid, hi = entry['correlation']
+                corr_bands = (lo, mid, hi)
+            texture = texture if texture is not None else 'smooth'
+
+        # Explicit legacy stereo_width overrides everything (warn-but-work)
+        if stereo_width is not None:
+            corr = 1.0 - max(0.0, min(1.0, stereo_width))
+            corr_bands = None
+            print(f"NOTE: stereo_width is legacy; mapped width {stereo_width:.2f} -> "
+                  f"correlation rho={corr:.2f} (linear)")
+
+        self.stereo_width = stereo_width  # kept for metadata/compat
+        self.correlation = corr if corr is not None else 0.0
+        self.correlation_bands = corr_bands
+
+        if texture not in ('raw', 'smooth'):
+            raise ValueError(f"Unsupported texture: {texture}. Must be 'raw' or 'smooth'")
+        self.texture = texture
+
+        self.target_lufs = target_lufs if target_lufs is not None else lufs_default
+
+        # Apply a stored closed-loop correction for this exact curve, if present
+        store = load_corrections(CORRECTIONS_PATH)
+        gain_fn, self.curve_fingerprint, had_correction = apply_stored_correction(gain_fn, store)
+        if had_correction:
+            print(f"Applying stored spectral correction {self.curve_fingerprint}")
+
+        # --- Basic sizing ---------------------------------------------------
+        self.total_samples = int(self.duration_seconds * self.sample_rate)
         self.chunk_samples = int(self.CHUNK_DURATION * self.sample_rate)
 
-        # Initialize filter states for chunked processing
+        # Filter state dict for the remaining IIR stages (LUFS K-weighting,
+        # organic spectral drift)
         self.filter_states = {}
 
-        # Pre-design filters (DSP optimization)
-        self._design_all_filters()
+        # K-weighting filters for LUFS
+        self.lufs_pre_b = np.array([1.53260026327012, -2.65041135748730, 1.16904917595255])
+        self.lufs_pre_a = np.array([1.0, -1.66375098226575, 0.71265752994786])
+        self.lufs_rlb_b = np.array([1.0, -2.0, 1.0])
+        self.lufs_rlb_a = np.array([1.0, -1.98998479513207, 0.98999499812227])
+
+        # The streamed spectral shaper + correlation blender
+        self.spectral_processor = SpectralProcessor(
+            self.sample_rate, gain_fn,
+            correlation=self.correlation,
+            correlation_bands=self.correlation_bands)
 
         # Initialize random number generator with deterministic seed for reproducibility
         # Uses stable SHA-256 hash instead of Python's str.__hash__() which varies per process
@@ -286,14 +385,6 @@ class BabyNoiseEngineOptimized:
 
         # Initialize LUFS measurement state with ring buffer (prevents O(n²) memory growth)
         self._init_lufs_state()
-
-        # Brown noise scaling factor (auto-calibrated on first chunk)
-        self.brown_noise_scale = 1.0
-        self._brown_calibrated = False
-
-        # Pink noise scaling factor (auto-calibrated on first chunk)
-        self._pink_scale = 1.0
-        self._pink_calibrated = False
 
         # Initialize lookahead limiter
         limiter_config = LimiterConfig(
@@ -307,18 +398,12 @@ class BabyNoiseEngineOptimized:
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
         print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (true-peak, 4x oversampled)")
-        print(f"Stereo width: {int(self.stereo_width * 100)}% {'(mono)' if self.stereo_width == 0 else '(subtle)' if self.stereo_width <= 0.3 else '(wide)'}")
-
-    def _validate_inputs(self, noise_type, sample_rate, bit_depth):
-        """Validate constructor inputs"""
-        if noise_type.lower() not in self.SUPPORTED_NOISE_TYPES:
-            raise ValueError(f"Unsupported noise type: {noise_type}")
-
-        if sample_rate not in self.SUPPORTED_SAMPLE_RATES:
-            raise ValueError(f"Unsupported sample rate: {sample_rate}")
-
-        if bit_depth not in self.SUPPORTED_BIT_DEPTHS:
-            raise ValueError(f"Unsupported bit depth: {bit_depth}")
+        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS, texture: {self.texture}")
+        if self.correlation_bands is not None:
+            lo, mid, hi = self.correlation_bands
+            print(f"Correlation targets: low={lo:.2f} mid={mid:.2f} high={hi:.2f}")
+        else:
+            print(f"Correlation target: rho={self.correlation:.2f}")
 
     def _parse_duration(self, duration_str):
         """Parse duration string to seconds with validation"""
@@ -344,163 +429,9 @@ class BabyNoiseEngineOptimized:
         except (IndexError, ValueError) as e:
             raise ValueError(f"Invalid duration format: {duration_str}. {str(e)}")
 
-    def _design_all_filters(self):
-        """Pre-design all filters for efficiency"""
-        nyquist = self.sample_rate / 2
-
-        # Brown noise filters - variant dependent
-        if self.noise_type == 'brown':
-            if self.brown_variant == 'deep':
-                # Original "windy" design - 150Hz LPF for deep bass character
-                self.brown_sos = butter(2, 150.0 / nyquist, btype='low', output='sos')
-            else:  # 'classic'
-                # Classic variant - 1st-order low-pass at 500Hz, gentler slope,
-                # more mid content than the 'deep' variant
-                self.brown_sos = butter(1, 500.0 / nyquist, btype='low', output='sos')
-            # DC removal high-pass (same for both)
-            self.brown_hp_sos = butter(4, 20.0 / nyquist, btype='high', output='sos')
-        else:
-            # Default brown filters (in case noise_type changes later)
-            self.brown_sos = butter(2, 150.0 / nyquist, btype='low', output='sos')
-            self.brown_hp_sos = butter(4, 20.0 / nyquist, btype='high', output='sos')
-
-        # Infant EQ filters
-        shelf_freq = 200 / nyquist
-        self.eq_shelf_sos = self._design_shelf_filter(shelf_freq, gain_db=3, filter_type='low')
-
-        # Gentle peaking cut instead of sharp notch (more natural sounding)
-        self.eq_notch_sos = self._design_peaking_filter(3500 / nyquist, gain_db=-3, Q=0.7)
-
-        # K-weighting filters for LUFS
-        self.lufs_pre_b = np.array([1.53260026327012, -2.65041135748730, 1.16904917595255])
-        self.lufs_pre_a = np.array([1.0, -1.66375098226575, 0.71265752994786])
-        self.lufs_rlb_b = np.array([1.0, -2.0, 1.0])
-        self.lufs_rlb_a = np.array([1.0, -1.98998479513207, 0.98999499812227])
-
-        # Stereo width enhancement filters (allpass filters for decorrelation)
-        # Design complementary allpass filters for L/R channels
-        # These create subtle phase differences without affecting frequency response
-        self.width_allpass_sos_l = self._design_allpass_filter(800 / nyquist, q=0.7)
-        self.width_allpass_sos_r = self._design_allpass_filter(1200 / nyquist, q=0.7)
-
-        # Additional allpass for more complex decorrelation
-        self.width_allpass2_sos_l = self._design_allpass_filter(2000 / nyquist, q=0.5)
-        self.width_allpass2_sos_r = self._design_allpass_filter(3000 / nyquist, q=0.5)
-
-        # HF smoothing filter - reduces harshness in white/pink noise
-        # Brown noise already has negligible HF content due to 150Hz LPF
-        # Tuning follows the market research "deep but not muffled" house sound:
-        # shelf roll-off starting in the 1-3kHz region, content retained up to
-        # ~8-10kHz for adults; the infant line is the deepest/warmest (womb-leaning)
-        if self.profile == 'classic':
-            # Bright broadband "static": no HF shaping at all
-            self.hf_smoothing_sos = None
-            self.hf_lpf_sos = None
-        elif self.profile == 'tinnitus':
-            # Broadband masking with mid-forward presence, full HF extension
-            self.hf_smoothing_sos = self._design_shelf_filter(
-                3000 / nyquist, gain_db=3.0, filter_type='high', S=0.7)
-            self.hf_lpf_sos = None
-        elif self.audience == 'adult':
-            # Adult line: warmth shaping with a gentle taper, not a brick wall
-            if self.noise_type == 'white':
-                self.hf_smoothing_sos = self._design_shelf_filter(
-                    2500 / nyquist, gain_db=-6.0, filter_type='high', S=0.7)
-                self.hf_lpf_sos = butter(1, 10000 / nyquist, btype='low', output='sos')
-            elif self.noise_type == 'pink':
-                self.hf_smoothing_sos = self._design_shelf_filter(
-                    2000 / nyquist, gain_db=-3.0, filter_type='high', S=0.8)
-                self.hf_lpf_sos = None
-            else:  # brown
-                self.hf_smoothing_sos = None
-                self.hf_lpf_sos = None
-        else:
-            # Infant line: deepest, warmest, most heavily low-passed profile
-            if self.noise_type == 'white':
-                # Stage 1: Warmth shaping (high shelf for color)
-                self.hf_smoothing_sos = self._design_shelf_filter(
-                    1000 / nyquist,
-                    gain_db=-10.0,
-                    filter_type='high',
-                    S=0.5
-                )
-                # Stage 2: Acoustic ceiling (LPF) - eliminates remaining HF hiss
-                # 2nd-order Butterworth gives -12dB/octave rolloff
-                self.hf_lpf_sos = butter(2, 4000 / nyquist, btype='low', output='sos')
-            elif self.noise_type == 'pink':
-                self.hf_smoothing_sos = self._design_shelf_filter(
-                    1500 / nyquist,
-                    gain_db=-6.0,
-                    filter_type='high',
-                    S=0.7
-                )
-                self.hf_lpf_sos = None  # Pink doesn't need LPF - already soft
-            else:
-                self.hf_smoothing_sos = None
-                self.hf_lpf_sos = None  # Brown has no HF content anyway
-
-        # Texture smoothing filters (independent of audience)
-        if self.texture == 'smooth':
-            if self.noise_type == 'white':
-                self.texture_shelf_sos = self._design_shelf_filter(
-                    8000 / nyquist, gain_db=-2.0, filter_type='high', S=0.7)
-                self.texture_lpf_sos = butter(1, 15000 / nyquist, btype='low', output='sos')
-            elif self.noise_type == 'pink':
-                self.texture_shelf_sos = self._design_shelf_filter(
-                    9000 / nyquist, gain_db=-1.0, filter_type='high', S=0.8)
-                self.texture_lpf_sos = None
-            else:  # brown
-                self.texture_shelf_sos = self._design_shelf_filter(
-                    10000 / nyquist, gain_db=-0.5, filter_type='high', S=0.9)
-                self.texture_lpf_sos = None
-        else:
-            self.texture_shelf_sos = None
-            self.texture_lpf_sos = None
-
-        # Pink noise IIR filter coefficients (Kellet-style)
-        self.pink_iir_coeffs = np.array([0.99886, 0.99332, 0.96900], dtype=np.float64)
-        self.pink_iir_gains = np.array([0.0555179, 0.0750759, 0.1538520], dtype=np.float64)
-        self.pink_iir_hf_gain = 0.5362
-
-    def _design_shelf_filter(self, freq, gain_db, filter_type='low', S=1.0):
-        """
-        Proper shelf filter (RBJ Audio EQ Cookbook).
-        freq: normalized to Nyquist (0..1)
-        gain_db: shelf gain in dB (+ boosts, - cuts)
-        filter_type: 'low' or 'high'
-        S: shelf slope (1.0 is a good default)
-        """
-        S = max(1e-6, float(S))  # Guard against invalid slope
-        A = 10 ** (gain_db / 40.0)          # sqrt(gain)
-        w0 = np.pi * freq
-        cosw0 = np.cos(w0)
-        sinw0 = np.sin(w0)
-
-        # RBJ shelf alpha
-        alpha = (sinw0 / 2.0) * np.sqrt((A + 1/A) * (1/S - 1) + 2.0)
-
-        if filter_type == 'low':
-            b0 =    A*((A+1) - (A-1)*cosw0 + 2*np.sqrt(A)*alpha)
-            b1 =  2*A*((A-1) - (A+1)*cosw0)
-            b2 =    A*((A+1) - (A-1)*cosw0 - 2*np.sqrt(A)*alpha)
-            a0 =        (A+1) + (A-1)*cosw0 + 2*np.sqrt(A)*alpha
-            a1 =   -2*((A-1) + (A+1)*cosw0)
-            a2 =        (A+1) + (A-1)*cosw0 - 2*np.sqrt(A)*alpha
-        else:  # 'high'
-            b0 =    A*((A+1) + (A-1)*cosw0 + 2*np.sqrt(A)*alpha)
-            b1 = -2*A*((A-1) + (A+1)*cosw0)
-            b2 =    A*((A+1) + (A-1)*cosw0 - 2*np.sqrt(A)*alpha)
-            a0 =        (A+1) - (A-1)*cosw0 + 2*np.sqrt(A)*alpha
-            a1 =    2*((A-1) - (A+1)*cosw0)
-            a2 =        (A+1) - (A-1)*cosw0 - 2*np.sqrt(A)*alpha
-
-        b = np.array([b0/a0, b1/a0, b2/a0], dtype=np.float64)
-        a = np.array([1.0, a1/a0, a2/a0], dtype=np.float64)
-        return signal.tf2sos(b, a)
-
     def _design_peaking_filter(self, freq, gain_db, Q=0.7):
         """
-        Peaking EQ filter (RBJ Audio EQ Cookbook).
+        Peaking EQ filter (RBJ Audio EQ Cookbook). Used by organic dynamics.
         freq: normalized to Nyquist (0..1)
         gain_db: boost/cut in dB
         Q: bandwidth (higher = narrower)
@@ -522,28 +453,6 @@ class BabyNoiseEngineOptimized:
         a = np.array([1.0, a1/a0, a2/a0], dtype=np.float64)
         return signal.tf2sos(b, a)
 
-    def _design_allpass_filter(self, freq, q=0.7):
-        """Design an allpass filter for phase decorrelation.
-
-        Args:
-            freq: Normalized frequency (0 to 1, where 1 = Nyquist)
-            q: Q factor for the filter
-        """
-        # freq is already normalized to Nyquist, convert to angular frequency
-        w0 = np.pi * freq  # Normalized: 0 to pi maps to 0 to Nyquist
-        alpha = np.sin(w0) / (2 * q)
-
-        # Allpass coefficients (peaking allpass / second-order section)
-        cos_w0 = np.cos(w0)
-        b = np.array([1 - alpha, -2 * cos_w0, 1 + alpha])
-        a = np.array([1 + alpha, -2 * cos_w0, 1 - alpha])
-
-        # Normalize
-        b = b / a[0]
-        a = a / a[0]
-
-        return signal.tf2sos(b, a)
-
     def _init_lufs_state(self):
         """Initialize or reset LUFS measurement state"""
         momentary_window_samples = int(0.4 * self.sample_rate)
@@ -563,15 +472,16 @@ class BabyNoiseEngineOptimized:
         }
 
     def _generate_noise_chunk(self, chunk_size):
-        """Generate a chunk of noise based on the configured noise type"""
-        if self.noise_type == 'white':
-            return self.generate_white_noise_chunk(chunk_size)
-        elif self.noise_type == 'pink':
-            return self.generate_pink_noise_chunk(chunk_size)
-        elif self.noise_type == 'brown':
-            return self.generate_brown_noise_chunk(chunk_size)
-        else:
-            raise ValueError(f"Unknown noise type: {self.noise_type}")
+        """Generate a chunk of shaped, correlation-controlled stereo noise.
+
+        Three white sources (shared bed + independent per channel) are drawn
+        per chunk, keeping the RNG stream identical regardless of mode; the
+        spectral processor handles shaping and stereo blending.
+        """
+        src = self.rng.standard_normal(size=(chunk_size, 3))
+        src *= 0.1  # -20 dB headroom; absolute level is set by LUFS targeting
+        out = self.spectral_processor.process(src[:, 0], src[:, 1], src[:, 2])
+        return out.astype(np.float32)
 
     def reset_for_pass(self, pass_num):
         """Reset state for a new pass"""
@@ -580,11 +490,8 @@ class BabyNoiseEngineOptimized:
         # Reset LUFS ring buffer
         self._init_lufs_state()
 
-        # Reset brown noise calibration for new pass
-        self._brown_calibrated = False
-
-        # Reset pink noise calibration for new pass
-        self._pink_calibrated = False
+        # Reset the spectral shaper's overlap tails
+        self.spectral_processor.reset()
 
         # Use deterministic seed that changes between passes
         seed = (self.base_seed + pass_num * 1_000_000) & 0x7FFFFFFF
@@ -601,244 +508,15 @@ class BabyNoiseEngineOptimized:
         # Reset lookahead limiter
         self.lookahead_limiter.reset()
 
-    def generate_white_noise_chunk(self, chunk_size):
-        """Generate a chunk of white noise"""
-        noise = self.rng.standard_normal(size=(chunk_size, self.channels)).astype(np.float32)
-        initial_scale = 0.1  # -20 dB
-        noise *= initial_scale
-        return noise
-
-    def generate_pink_noise_chunk(self, chunk_size: int) -> np.ndarray:
-        """Generate pink noise using a fast stateful IIR pinking filter with auto-calibration."""
-
-        # Generate white noise (float64 for filter stability)
-        white = self.rng.standard_normal(size=(chunk_size, self.channels)).astype(np.float64)
-
-        # Init filter state if needed: z shape (3, channels)
-        if 'pink_iir' not in self.filter_states:
-            self.filter_states['pink_iir'] = {
-                'z': np.zeros((3, self.channels), dtype=np.float64)
-            }
-
-        z = self.filter_states['pink_iir']['z']
-        pink = np.zeros_like(white, dtype=np.float64)
-
-        # Apply Kellet-style IIR filtering (3 poles × channels)
-        for pole in range(3):
-            b = np.array([self.pink_iir_gains[pole]], dtype=np.float64)
-            a = np.array([1.0, -self.pink_iir_coeffs[pole]], dtype=np.float64)
-
-            for ch in range(self.channels):
-                y, zf = signal.lfilter(b, a, white[:, ch], zi=np.array([z[pole, ch]], dtype=np.float64))
-                z[pole, ch] = zf[0]
-                pink[:, ch] += y
-
-        # Add HF extension
-        pink += white * self.pink_iir_hf_gain
-
-        # AUTO-CALIBRATION: Match white noise RMS level (once on first chunk)
-        if not self._pink_calibrated:
-            warmup = max(1, int(chunk_size * 0.1))
-            pink_rms = np.sqrt(np.mean(pink[warmup:] ** 2))
-            target_rms = 0.1  # Match white noise RMS
-
-            if pink_rms > 1e-10:
-                self._pink_scale = target_rms / pink_rms
-            else:
-                self._pink_scale = 1.0
-
-            self._pink_calibrated = True
-            print(f"Pink noise auto-calibrated: scale={self._pink_scale:.3f} ({20*np.log10(self._pink_scale):.1f} dB)")
-
-        pink *= self._pink_scale
-
-        # 20 Hz HPF to prevent drift (stateful)
-        hp_sos = self.brown_hp_sos
-        if 'pink_hp' not in self.filter_states:
-            self.filter_states['pink_hp'] = {}
-            for ch in range(self.channels):
-                self.filter_states['pink_hp'][ch] = sosfilt_zi(hp_sos) * pink[0, ch]
-
-        for ch in range(self.channels):
-            pink[:, ch], self.filter_states['pink_hp'][ch] = sosfilt(
-                hp_sos, pink[:, ch], zi=self.filter_states['pink_hp'][ch]
-            )
-
-        return pink.astype(np.float32)
-
-    def generate_brown_noise_chunk(self, chunk_size):
-        """Generate a chunk of brown noise using stateful filtering with auto-calibration"""
-        # Start with white noise
-        white = self.generate_white_noise_chunk(chunk_size)
-        white_cpu = white
-
-        # Shape guard: Ensure white_cpu is (N, self.channels)
-        if white_cpu.ndim == 1:
-            white_cpu = white_cpu[:, None]
-
-        if white_cpu.shape[1] == 1 and self.channels == 2:
-            white_cpu = np.repeat(white_cpu, 2, axis=1)
-
-        if white_cpu.shape[1] > self.channels:
-            white_cpu = white_cpu[:, :self.channels]
-
-        brown = np.zeros_like(white_cpu, dtype=np.float64)
-
-        # Apply brownian filter to each channel with state
-        for ch in range(self.channels):
-            ch_data = white_cpu[:, ch].astype(np.float64)
-
-            if 'brown_filter' not in self.filter_states:
-                self.filter_states['brown_filter'] = {}
-
-            if ch not in self.filter_states['brown_filter']:
-                self.filter_states['brown_filter'][ch] = sosfilt_zi(self.brown_sos) * ch_data[0]
-
-            filtered, self.filter_states['brown_filter'][ch] = \
-                sosfilt(self.brown_sos, ch_data, zi=self.filter_states['brown_filter'][ch])
-
-            # Apply DC removal high-pass filter
-            if 'brown_hp' not in self.filter_states:
-                self.filter_states['brown_hp'] = {}
-
-            if ch not in self.filter_states['brown_hp']:
-                self.filter_states['brown_hp'][ch] = sosfilt_zi(self.brown_hp_sos) * filtered[0]
-
-            filtered, self.filter_states['brown_hp'][ch] = \
-                sosfilt(self.brown_hp_sos, filtered, zi=self.filter_states['brown_hp'][ch])
-
-            brown[:, ch] = filtered
-
-        # Auto-calibration: Match brown noise RMS to white noise RMS
-        if not self._brown_calibrated:
-            white_rms_per_ch = np.sqrt(np.mean(white_cpu.astype(np.float64) ** 2, axis=0))
-            target_rms = float(np.mean(white_rms_per_ch))
-
-            warmup_samples = max(1, int(chunk_size * 0.1))
-            brown_stable = brown[warmup_samples:, :]
-            if brown_stable.size > 0:
-                brown_rms_per_ch = np.sqrt(np.mean(brown_stable ** 2, axis=0))
-                brown_rms = float(np.mean(brown_rms_per_ch))
-            else:
-                brown_rms = float(np.sqrt(np.mean(brown ** 2)))
-
-            if brown_rms > 1e-10:
-                scale = target_rms / brown_rms
-            else:
-                print(f"WARNING: Brown noise RMS is near zero ({brown_rms:.2e})")
-                scale = 1.0
-
-            min_scale = 10 ** (-40 / 20)
-            max_scale = 10 ** (40 / 20)
-            unclamped_scale = scale
-            scale = float(np.clip(scale, min_scale, max_scale))
-
-            if scale != unclamped_scale:
-                print(f"WARNING: Brown calibration scale clamped")
-
-            self.brown_noise_scale = scale
-            self._brown_calibrated = True
-            print(f"Brown noise auto-calibrated: scale={self.brown_noise_scale:.3f} ({20*np.log10(self.brown_noise_scale):.1f} dB)")
-
-        brown = brown * self.brown_noise_scale
-        return brown.astype(np.float32)
-
     def apply_processing_chain_chunk(self, audio_chunk, chunk_idx=0):
-        """Apply all processing to a single chunk"""
-        # Apply infant/audience EQ FIRST
-        audio_chunk = self.apply_infant_eq_stateful(audio_chunk)
-
-        # Apply texture HF smoothing (independent of audience EQ)
-        audio_chunk = self.apply_texture_smoothing(audio_chunk)
-
-        # Apply organic dynamics (amplitude breathing, spectral drift, stereo wander)
+        """Apply all post-shaping processing to a single chunk"""
+        # Organic dynamics (amplitude breathing, spectral drift, stereo wander)
         audio_chunk = self.apply_organic_dynamics(audio_chunk, chunk_idx)
-
-        # Apply stereo width enhancement AFTER EQ and dynamics
-        audio_chunk = self.apply_stereo_width_enhancement(audio_chunk)
 
         # Update LUFS measurement state
         self.update_lufs_measurement(audio_chunk)
 
         return audio_chunk
-
-    def apply_infant_eq_stateful(self, audio):
-        """Apply EQ with state preservation"""
-        filtered = audio.copy()
-
-        # Infant EQ: low shelf boost + peaking cut (baby mode only)
-        if self.audience == 'baby':
-            # Initialize filter states if needed
-            if 'eq_shelf' not in self.filter_states:
-                self.filter_states['eq_shelf'] = {}
-                for ch in range(self.channels):
-                    self.filter_states['eq_shelf'][ch] = sosfilt_zi(self.eq_shelf_sos) * filtered[0, ch]
-
-            if 'eq_notch' not in self.filter_states:
-                self.filter_states['eq_notch'] = {}
-                for ch in range(self.channels):
-                    self.filter_states['eq_notch'][ch] = sosfilt_zi(self.eq_notch_sos) * filtered[0, ch]
-
-            # Apply filters with state
-            for ch in range(self.channels):
-                filtered[:, ch], self.filter_states['eq_shelf'][ch] = \
-                    sosfilt(self.eq_shelf_sos, filtered[:, ch], zi=self.filter_states['eq_shelf'][ch])
-                filtered[:, ch], self.filter_states['eq_notch'][ch] = \
-                    sosfilt(self.eq_notch_sos, filtered[:, ch], zi=self.filter_states['eq_notch'][ch])
-
-        # Apply HF smoothing for white/pink noise (reduces harshness)
-        if self.hf_smoothing_sos is not None:
-            if 'eq_hf_smooth' not in self.filter_states:
-                self.filter_states['eq_hf_smooth'] = {}
-                for ch in range(self.channels):
-                    self.filter_states['eq_hf_smooth'][ch] = sosfilt_zi(self.hf_smoothing_sos) * filtered[0, ch]
-
-            for ch in range(self.channels):
-                filtered[:, ch], self.filter_states['eq_hf_smooth'][ch] = \
-                    sosfilt(self.hf_smoothing_sos, filtered[:, ch], zi=self.filter_states['eq_hf_smooth'][ch])
-
-        # Apply LPF "acoustic ceiling" for white noise (Stage 2)
-        # This eliminates the "static tail" that shelving filters leave behind
-        if hasattr(self, 'hf_lpf_sos') and self.hf_lpf_sos is not None:
-            if 'eq_hf_lpf' not in self.filter_states:
-                self.filter_states['eq_hf_lpf'] = {}
-                for ch in range(self.channels):
-                    self.filter_states['eq_hf_lpf'][ch] = sosfilt_zi(self.hf_lpf_sos) * 0.0
-
-            for ch in range(self.channels):
-                filtered[:, ch], self.filter_states['eq_hf_lpf'][ch] = \
-                    sosfilt(self.hf_lpf_sos, filtered[:, ch], zi=self.filter_states['eq_hf_lpf'][ch])
-
-        return filtered
-
-    def apply_texture_smoothing(self, audio):
-        """Apply texture smoothing HF shelf (independent of audience EQ)"""
-        if self.texture != 'smooth':
-            return audio
-
-        filtered = audio.copy()
-
-        # Texture HF shelf
-        if self.texture_shelf_sos is not None:
-            if 'texture_shelf' not in self.filter_states:
-                self.filter_states['texture_shelf'] = {}
-                for ch in range(self.channels):
-                    self.filter_states['texture_shelf'][ch] = sosfilt_zi(self.texture_shelf_sos) * filtered[0, ch]
-            for ch in range(self.channels):
-                filtered[:, ch], self.filter_states['texture_shelf'][ch] = \
-                    sosfilt(self.texture_shelf_sos, filtered[:, ch], zi=self.filter_states['texture_shelf'][ch])
-
-        # Texture LPF (white noise only)
-        if self.texture_lpf_sos is not None:
-            if 'texture_lpf' not in self.filter_states:
-                self.filter_states['texture_lpf'] = {}
-                for ch in range(self.channels):
-                    self.filter_states['texture_lpf'][ch] = sosfilt_zi(self.texture_lpf_sos) * 0.0
-            for ch in range(self.channels):
-                filtered[:, ch], self.filter_states['texture_lpf'][ch] = \
-                    sosfilt(self.texture_lpf_sos, filtered[:, ch], zi=self.filter_states['texture_lpf'][ch])
-
-        return filtered
 
     def apply_organic_dynamics(self, audio_chunk, chunk_idx):
         """Apply organic dynamics: slow amplitude breathing, spectral drift, and stereo wander.
@@ -886,12 +564,13 @@ class BabyNoiseEngineOptimized:
             0.2 * np.sin(2 * np.pi * t / 37.7)
         )
 
-        # Noise-type-specific center frequency and modulation range
-        if self.noise_type == 'white':
+        # Noise-family-specific center frequency and modulation range
+        drift_family = self.noise_type if self.noise_type in ('white', 'pink', 'brown') else 'white'
+        if drift_family == 'white':
             center_freq = 4000.0
             mod_range = 1500.0
             gain_db = 1.5
-        elif self.noise_type == 'pink':
+        elif drift_family == 'pink':
             center_freq = 1500.0
             mod_range = 500.0
             gain_db = 1.0
@@ -918,11 +597,11 @@ class BabyNoiseEngineOptimized:
         if 'spectral_drift' not in self.filter_states:
             self.filter_states['spectral_drift'] = {}
             for ch in range(self.channels):
-                self.filter_states['spectral_drift'][ch] = sosfilt_zi(drift_sos) * 0.0
+                self.filter_states['spectral_drift'][ch] = signal.sosfilt_zi(drift_sos) * 0.0
 
         for ch in range(self.channels):
             output[:, ch], self.filter_states['spectral_drift'][ch] = \
-                sosfilt(drift_sos, output[:, ch], zi=self.filter_states['spectral_drift'][ch])
+                signal.sosfilt(drift_sos, output[:, ch], zi=self.filter_states['spectral_drift'][ch])
 
         # ── Layer 3: Stereo Wander ──
         # Slowly drift the L/R balance for spatial movement
@@ -961,46 +640,6 @@ class BabyNoiseEngineOptimized:
             chunk_cpu = chunk_cpu + tpdf.astype(np.float32)
 
         return np.clip(chunk_cpu, -1.0, 1.0)
-
-    def apply_stereo_width_enhancement(self, audio):
-        """Apply stereo width enhancement using allpass filters for decorrelation"""
-        if self.stereo_width == 0.0:
-            mono = np.mean(audio, axis=1, keepdims=True)
-            return np.tile(mono, (1, 2))
-
-        enhanced = np.zeros_like(audio)
-
-        # Left channel - apply first set of allpass filters
-        if 'width_allpass_l' not in self.filter_states:
-            self.filter_states['width_allpass_l'] = sosfilt_zi(self.width_allpass_sos_l) * 0.0
-            self.filter_states['width_allpass2_l'] = sosfilt_zi(self.width_allpass2_sos_l) * 0.0
-
-        temp_l, self.filter_states['width_allpass_l'] = \
-            sosfilt(self.width_allpass_sos_l, audio[:, 0], zi=self.filter_states['width_allpass_l'])
-        enhanced[:, 0], self.filter_states['width_allpass2_l'] = \
-            sosfilt(self.width_allpass2_sos_l, temp_l, zi=self.filter_states['width_allpass2_l'])
-
-        # Right channel - apply second set of allpass filters
-        if 'width_allpass_r' not in self.filter_states:
-            self.filter_states['width_allpass_r'] = sosfilt_zi(self.width_allpass_sos_r) * 0.0
-            self.filter_states['width_allpass2_r'] = sosfilt_zi(self.width_allpass2_sos_r) * 0.0
-
-        temp_r, self.filter_states['width_allpass_r'] = \
-            sosfilt(self.width_allpass_sos_r, audio[:, 1], zi=self.filter_states['width_allpass_r'])
-        enhanced[:, 1], self.filter_states['width_allpass2_r'] = \
-            sosfilt(self.width_allpass2_sos_r, temp_r, zi=self.filter_states['width_allpass2_r'])
-
-        # M/S processing for extra width
-        if self.stereo_width > 0.5:
-            mid = (enhanced[:, 0] + enhanced[:, 1]) * 0.5
-            side = (enhanced[:, 0] - enhanced[:, 1]) * 0.5
-            width_boost = 1.0 + (self.stereo_width - 0.5) * 0.6
-            side *= width_boost
-            enhanced[:, 0] = mid + side
-            enhanced[:, 1] = mid - side
-
-        mixed = audio * (1.0 - self.stereo_width * 0.3) + enhanced * (self.stereo_width * 0.3)
-        return mixed
 
     def update_lufs_measurement(self, audio_chunk):
         """Update LUFS measurement state with new chunk (BS.1770-4 compliant) using ring buffer"""
@@ -1146,7 +785,7 @@ class BabyNoiseEngineOptimized:
             if progress_callback:
                 progress_callback(stage, percent)
 
-        print(f"\nGenerating {self.duration_seconds/60:.1f} minutes of {self.noise_type} noise...")
+        print(f"\nGenerating {self.duration_seconds/60:.1f} minutes of {self.noise_type} noise ({self.mode} mode)...")
         print(f"Sample rate: {self.sample_rate} Hz, Bit depth: {self.bit_depth}-bit")
 
         # ================================================================
@@ -1241,8 +880,12 @@ class BabyNoiseEngineOptimized:
             audio_file['ARTIST'] = 'Baby Noise Engine (Optimized)'
             audio_file['DATE'] = str(datetime.now().year)
             audio_file['GENRE'] = 'Ambient'
-            audio_file['COMMENT'] = f'Duration: {self.duration_seconds/60:.1f} min, LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBTP, Type: {self.noise_type}, Audience: {self.audience}, Texture: {self.texture}, Profile: {self.profile}'
-            audio_file['ENCODER'] = 'Baby Noise Engine Optimized v2.3'
+            audio_file['COMMENT'] = (f'Duration: {self.duration_seconds/60:.1f} min, '
+                                     f'LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBTP, '
+                                     f'Type: {self.noise_type}, Audience: {self.audience}, '
+                                     f'Texture: {self.texture}, Profile: {self.profile}, '
+                                     f'Mode: {self.mode}')
+            audio_file['ENCODER'] = 'Baby Noise Engine Optimized v3.0'
             audio_file.save()
             print("Metadata embedded successfully!")
         except ImportError:
@@ -1256,8 +899,8 @@ class BabyNoiseEngineOptimized:
 
 
 def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
-                   stereo_width=0.3, brown_variant='classic', audience='baby', texture='smooth',
-                   profile='standard'):
+                   stereo_width=None, brown_variant='classic', audience='baby', texture=None,
+                   profile='standard', seed=None, **engine_kwargs):
     """Main function to generate noise using optimized engine"""
 
     def progress_callback(stage, percent):
@@ -1272,7 +915,9 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
             brown_variant=brown_variant,
             audience=audience,
             texture=texture,
-            profile=profile
+            profile=profile,
+            seed=seed,
+            **engine_kwargs,
         )
 
         prefix = 'baby' if audience == 'baby' else 'adult'
@@ -1292,36 +937,127 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
         return None
 
 
+def _build_arg_parser():
+    import argparse
+    p = argparse.ArgumentParser(
+        description='AudioEngine - parametric, analysis-driven noise synthesis')
+    # Legacy options (unchanged behavior)
+    p.add_argument('--noise', choices=['white', 'pink', 'brown'], default=None,
+                   help='legacy noise type (default: pink)')
+    p.add_argument('--brown-deep', action='store_true',
+                   help='use the deep brown variant (headphones recommended)')
+    p.add_argument('--adult', action='store_true', help='adult audience (default: baby)')
+    p.add_argument('--raw', action='store_true', help='raw texture (no organic dynamics)')
+    p.add_argument('--profile', choices=['standard', 'classic', 'tinnitus'], default='standard',
+                   help='sound profile (white noise only)')
+    # Generic options
+    p.add_argument('--duration', default='30 mins', help="e.g. '30 mins', '2 hours'")
+    p.add_argument('--seed', type=int, default=None, help='PRNG seed for reproducibility')
+    p.add_argument('--lufs', type=float, default=None, help='target loudness (LUFS)')
+    p.add_argument('-o', '--output', default=None, help='output filename')
+    # Stereo control
+    p.add_argument('--stereo-width', type=float, default=None,
+                   help='legacy stereo width 0..1 (mapped to correlation rho=1-width)')
+    p.add_argument('--correlation', type=float, default=None,
+                   help='target interchannel correlation rho in [-1, 1]')
+    # Parametric mode
+    p.add_argument('--slope', type=float, default=None,
+                   help='spectral slope dB/octave (+2 to -18); enables parametric mode')
+    p.add_argument('--plateau', type=float, default=None,
+                   help='low-end plateau corner (Hz)')
+    p.add_argument('--lowpass-knee', type=float, default=None,
+                   help='high-frequency low-pass knee (Hz)')
+    p.add_argument('--lowpass-order', type=int, default=4, help='low-pass order (2-8)')
+    p.add_argument('--band-boost', action='append', default=[], metavar='FREQ:GAIN:Q',
+                   help='parametric peak/cut, e.g. 432:2.5:1 (repeatable)')
+    p.add_argument('--hp', type=float, default=8.0, help='infrasonic high-pass corner (Hz)')
+    # Presets and match mode
+    p.add_argument('--preset', default=None, help='preset id (see --list-presets)')
+    p.add_argument('--list-presets', action='store_true', help='list presets and exit')
+    p.add_argument('--match', default=None, metavar='ANALYSIS.json',
+                   help='reproduce a measured spectrum from an analyzer JSON')
+    p.add_argument('--match-index', type=int, default=None,
+                   help='index into an analyzer JSON array')
+    p.add_argument('--match-file', default=None, metavar='SUBSTRING',
+                   help='select array entry by filename substring')
+    # Verification
+    p.add_argument('--verify', action='store_true',
+                   help='closed-loop check: render 300 s, analyze, report vs target, '
+                        'apply one correction pass if needed')
+    return p
+
+
+def _parse_band_boosts(items):
+    boosts = []
+    for it in items:
+        try:
+            f, g, q = it.split(':')
+            boosts.append((float(f), float(g), float(q)))
+        except ValueError:
+            raise ValueError(f"Invalid --band-boost {it!r}; expected FREQ:GAIN:Q")
+    return boosts
+
+
 # Example usage
 if __name__ == "__main__":
-    import sys
+    args = _build_arg_parser().parse_args()
 
-    # Parse brown variant ('classic' is the default; 'deep' is a headphone-oriented opt-in)
-    brown_variant = 'deep' if '--brown-deep' in sys.argv else 'classic'
+    if args.list_presets:
+        from presets import PRESETS
+        for pid, p in sorted(PRESETS.items()):
+            print(f"{pid:16s} {p['description']}")
+        raise SystemExit(0)
 
-    # Parse audience mode
-    audience = 'adult' if '--adult' in sys.argv else 'baby'
+    audience = 'adult' if args.adult else 'baby'
+    texture = 'raw' if args.raw else None  # None = mode default
+    brown_variant = 'deep' if args.brown_deep else 'classic'
 
-    # Parse texture mode
-    texture = 'raw' if '--raw' in sys.argv else 'smooth'
+    engine_kwargs = {}
+    noise_type = args.noise or 'pink'
 
-    # Parse sound profile (white noise only)
-    profile = 'standard'
-    if '--profile' in sys.argv:
-        idx = sys.argv.index('--profile')
-        if idx + 1 < len(sys.argv):
-            profile = sys.argv[idx + 1]
+    if args.match:
+        from match import load_match_target
+        target = load_match_target(args.match, index=args.match_index,
+                                   substring=args.match_file)
+        print(f"Match target: {target.name}")
+        engine_kwargs['match_target'] = target
+    elif args.preset:
+        engine_kwargs['preset'] = args.preset
+    elif args.slope is not None:
+        engine_kwargs['spec'] = SpectrumSpec(
+            slope_db_per_octave=args.slope,
+            plateau_hz=args.plateau,
+            lowpass_knee_hz=args.lowpass_knee,
+            lowpass_order=args.lowpass_order,
+            band_boosts=_parse_band_boosts(args.band_boost),
+            hp_hz=args.hp,
+        )
 
-    # Parse noise type
-    noise_type = 'pink'  # default
-    if '--noise' in sys.argv:
-        idx = sys.argv.index('--noise')
-        if idx + 1 < len(sys.argv):
-            noise_type = sys.argv[idx + 1]
+    if args.verify:
+        from match import verify_engine_kwargs
+        verify_engine_kwargs(noise_type=noise_type, brown_variant=brown_variant,
+                             audience=audience, texture=texture, profile=args.profile,
+                             stereo_width=args.stereo_width, correlation=args.correlation,
+                             target_lufs=args.lufs, **engine_kwargs)
+        raise SystemExit(0)
 
-    # Generate 30 minutes of noise with progress
-    output_file = main_optimized(noise_type=noise_type, duration='30 mins', show_progress=True,
-                                 brown_variant=brown_variant, audience=audience, texture=texture,
-                                 profile=profile)
-    if output_file:
-        print(f"\nOptimized generation complete! Output: {output_file}")
+    output = args.output
+    filename = main_optimized(
+        noise_type=noise_type,
+        duration=args.duration,
+        show_progress=True,
+        stereo_width=args.stereo_width,
+        brown_variant=brown_variant,
+        audience=audience,
+        texture=texture,
+        profile=args.profile,
+        seed=args.seed,
+        target_lufs=args.lufs,
+        correlation=args.correlation,
+        **engine_kwargs,
+    )
+    if filename:
+        if output:
+            os.replace(filename, output if output.endswith('.flac') else output + '.flac')
+            filename = output
+        print(f"\nOptimized generation complete! Output: {filename}")
