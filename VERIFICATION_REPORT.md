@@ -36,19 +36,26 @@ engine). The new engine reproduces them from measured 1/3-octave curves.
 
 ## Preset gate (render vs preset target curve)
 
-| Preset | max band Δ 50 Hz–8k | max band Δ edges | LUFS Δ | ρ Δ | result |
-|---|---|---|---|---|---|
-| white_classic | 0.17 | 0.35 | +0.08 | 0.000 | PASS |
-| white_dark | 0.41 | 0.28 | −0.12 | −0.001 | PASS |
-| pink_textbook | 0.16 | 0.17 | −0.05 | +0.002 | PASS |
-| pink_deep | 1.02 | 0.21 | +0.16 | +0.004 | PASS (1 stored correction pass) |
-| pink_warm_432 | 0.33 | 0.32 | −0.15 | +0.001 | PASS |
-| brown_standard | 0.62 | 0.09 | −0.06 | −0.001 | PASS |
-| brown_abyss | 0.03 | 0.00 | +0.22 | +0.007 | PASS (1 stored correction pass) |
+Presets were tuned with the analyzer in the loop (`tune_presets.py`) so the
+*render* measures like the competitor cluster it is named after: the nominal
+spec slope is steeper than the measured slope where a plateau dilutes the
+analyzer's 42–1599 Hz fit range. The slope column shows target (the cluster's
+median measured slope) vs measured delta - enforced for every preset.
 
-Corrections are persisted in `corrections.json`; repeat renders pass first
-try. Preset slope checks are report-only when a low-pass knee is present
-(the analyzer's slope fit range overlaps the knee by design).
+| Preset | slope target / Δ | centroid target / measured | max band Δ 50 Hz–8k | edges | LUFS Δ | ρ Δ | result |
+|---|---|---|---|---|---|---|---|
+| white_classic | -1.2 / -0.03 | 520 / 752 | 0.32 | 0.37 | -0.03 | +0.001 | PASS |
+| white_dark | -8.1 / -0.04 | 150 / 119 | 0.44 | 0.28 | +0.06 | -0.001 | PASS |
+| pink_textbook | -4.6 / -0.03 | 240 / 249 | 0.16 | 0.17 | -0.05 | +0.002 | PASS |
+| pink_deep | -14.2 / +0.03 | 91 / 58 | 0.61 | 0.19 | +0.16 | +0.004 | PASS |
+| pink_warm_432 | -6.8 / -0.01 | 167 / 152 | 0.38 | 0.33 | +0.01 | 0.000 | PASS |
+| brown_standard | -10.8 / +0.05 | 68 / 85 | 0.68 | 0.11 | +0.07 | 0.000 | PASS |
+| brown_abyss | -16.9 / -0.09 | 60 / 59 | 0.06 | 0.02 | +0.22 | +0.006 | PASS (stored correction) |
+
+(Audit follow-up: the first preset revision verified renders only against
+each preset's own target curve, and white_dark measured -4.9 dB/oct vs its
+cluster's -8.0. Retuned with analyzer-in-loop grid search; slope is now an
+enforced acceptance criterion for presets via `measured_slope`.)
 
 ## Match mode — competitor reproductions
 
@@ -121,5 +128,6 @@ RESULT: PASS
 ```bash
 .venv/Scripts/python.exe capture_baselines.py      # baseline renders + analyses
 .venv/Scripts/python.exe final_verification.py     # writes report/ and summary.json
+.venv/Scripts/python.exe tune_presets.py           # preset measured-slope check vs clusters
 .venv/Scripts/python.exe -m unittest test_engine   # unit tests
 ```

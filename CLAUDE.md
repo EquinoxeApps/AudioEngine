@@ -96,18 +96,22 @@ seed = bit-identical file.
 
 ## Presets
 
-Derived from 30 analyzed top-performing YouTube noise videos
-(`fit_presets.py` grid-fits cluster median band profiles; refine there).
+Derived from 30 analyzed top-performing YouTube noise videos:
+`fit_presets.py` grid-fits cluster median band profiles for starting
+parameters, then `tune_presets.py` refines them with the analyzer in the
+loop so each preset measures like its cluster. Nominal spec slopes are
+steeper than measured where a plateau dilutes the analyzer's fit range;
+"measures" is the analyzer-fitted slope of the render.
 
-| Preset id | Slope (dB/oct) | Knee | LUFS | rho | Character |
+| Preset id | Measures (dB/oct) | Knee | LUFS | rho | Character |
 |---|---|---|---|---|---|
-| `white_classic` | -0.5, plateau 160 | 2.5k o2 | -14 | 0.0 | Bright full-spectrum static |
-| `white_dark` | -8, plateau 160 | 2k o2 | -14 | 0.2 | What most "white noise" videos actually are |
-| `pink_textbook` | -4.5, plateau 45 | 2k o2 | -14 | 0.5 | ADHD/Pomodoro cluster |
-| `pink_deep` | -14, plateau 60 | 800 o4 | -17 | 0 / high -0.8 | Soothing/thick cluster |
-| `pink_warm_432` | -7, plateau 160 | 2k o2 | -14.6 | 0.0 | +2.5 dB peak at 432 Hz (Q=1) |
-| `brown_standard` | -11.5, plateau 160 | 2k o2 | -16 | 0.55 | Classic house curve |
-| `brown_abyss` | -17, plateau 60 | 1k o4 | -16 | 0.35 | Depths/deep-focus cluster |
+| `white_classic` | ~-1.2 | 2.5k o3 | -14 | 0.0 | Bright full-spectrum static |
+| `white_dark` | ~-8.0 | none | -14 | 0.2 | What most "white noise" videos actually are |
+| `pink_textbook` | ~-4.6 | 2k o2 | -14 | 0.5 | ADHD/Pomodoro cluster |
+| `pink_deep` | ~-14.2 | 1k o3 | -17 | 0 / high -0.8 | Soothing/thick cluster |
+| `pink_warm_432` | ~-6.8 | none | -14.6 | 0.0 | +2.5 dB peak at 432 Hz (Q=1) |
+| `brown_standard` | ~-10.8 | 2k o2 | -16 | 0.55 | Classic house curve |
+| `brown_abyss` | ~-16.9 | 1k o3 | -16 | 0.35 | Depths/deep-focus cluster |
 
 ## Match mode
 

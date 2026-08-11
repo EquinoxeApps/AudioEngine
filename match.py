@@ -270,16 +270,23 @@ def _expectations(engine, engine_kwargs):
                 entry['slope'], LEGACY_LUFS_TOL)
     if engine.mode == 'preset':
         from presets import PRESETS
-        spec = PRESETS[engine.preset_id]['spec']
+        pdef = PRESETS[engine.preset_id]
+        spec = pdef['spec']
+        # Presets are tuned so the *render* measures this slope (the nominal
+        # spec slope is steeper where a plateau dilutes the analyzer's fit
+        # range), so the slope check is always enforced for presets.
+        slope = pdef.get('measured_slope')
     else:  # spec
         spec = engine_kwargs['spec']
+        slope = None
     centers = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
     # Expected band-integrated levels = PSD response + bandwidth tilt
     levels = spec.gain_db(centers, engine.sample_rate) + 10.0 * np.log10(centers / 1000.0)
     bands = list(zip(centers.tolist(), levels.tolist()))
-    # Fitted-slope check is only meaningful for a clean power law
-    slope = spec.slope_db_per_octave \
-        if (spec.lowpass_knee_hz is None and not spec.band_boosts) else None
+    # For raw spec mode, the fitted-slope check is only meaningful for a
+    # clean power law
+    if slope is None and spec.lowpass_knee_hz is None and not spec.band_boosts:
+        slope = spec.slope_db_per_octave
     return (bands, engine.target_lufs, corr, corr_bands, slope, LUFS_TOL)
 
 
