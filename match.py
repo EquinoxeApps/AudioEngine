@@ -142,6 +142,11 @@ def _band_tol(center_hz):
     return BAND_TOL_EDGES_DB
 
 
+# Below this aligned absolute level a target band is unverifiable: it sits at
+# or under the 24-bit / limiter modulation noise floor of any real render.
+HARD_FLOOR_DB = -130.0
+
+
 def compare_results(expected_bands, measured_bands, lufs_target, lufs_measured,
                     corr_target, corr_measured, slope_target=None, slope_measured=None,
                     lufs_tol=LUFS_TOL):
@@ -150,8 +155,10 @@ def compare_results(expected_bands, measured_bands, lufs_target, lufs_measured,
     expected_bands / measured_bands: lists of (center_hz, level_dbfs).
     The band comparison is shape-based: a single broadband offset (median
     delta over 50 Hz - 8 kHz) is removed, since absolute level is governed
-    by the LUFS check. Floored source bands (<= FLOOR_DB) are checked as
-    ceilings only ("at most this level").
+    by the LUFS check. Bands whose aligned absolute target level is at or
+    below FLOOR_DB are codec/noise floor: checked as ceilings only ("at most
+    this level"), and ceilings below HARD_FLOOR_DB are clamped to it (a
+    render physically cannot go below its own quantization noise floor).
     """
     exp = {c: l for c, l in expected_bands}
     meas = {c: l for c, l in measured_bands}
@@ -160,15 +167,20 @@ def compare_results(expected_bands, measured_bands, lufs_target, lufs_measured,
     raw = {c: meas[c] - exp[c] for c in centers}
     mid_band = [c for c in centers if 50.0 <= c <= 8000.0 and exp[c] > FLOOR_DB]
     offset = float(np.median([raw[c] for c in mid_band])) if mid_band else 0.0
+    # Recompute the offset excluding bands that are floored once aligned
+    mid_band2 = [c for c in mid_band if exp[c] + offset > FLOOR_DB]
+    if mid_band2:
+        offset = float(np.median([raw[c] for c in mid_band2]))
 
     rows = []
     bands_ok = True
     for c in centers:
         delta = raw[c] - offset
         tol = _band_tol(c)
-        if exp[c] <= FLOOR_DB:
+        aligned = exp[c] + offset  # aligned absolute target level
+        if aligned <= FLOOR_DB:
             # Codec/noise floor: ceiling check only, don't chase it
-            ok = raw[c] <= tol
+            ok = meas[c] <= max(aligned, HARD_FLOOR_DB) + tol
             note = 'floor(cap)'
         else:
             ok = abs(delta) <= tol
@@ -333,7 +345,8 @@ def verify_engine_kwargs(out_dir='outputs', **engine_kwargs):
             deltas = []
             for r, o in zip(report['rows'], old):
                 if r['note']:  # floored band: only correct ceiling violations
-                    excess = max(0.0, (r['measured'] - r['target']))
+                    aligned = r['target'] + report['offset_db']
+                    excess = max(0.0, r['measured'] - max(aligned, HARD_FLOOR_DB))
                     deltas.append(o + excess)
                 else:
                     deltas.append(o + r['delta'])

@@ -303,6 +303,40 @@
                     </p>
                 </div>
 
+                <!-- Spectral Preset (optional) -->
+                <div class="mb-8">
+                    <label class="block text-sleep-200 text-sm font-medium mb-3">
+                        Spectral Preset
+                        <span class="text-sleep-400 font-normal ml-2">Optional — analysis-derived competitor profiles</span>
+                    </label>
+                    <select id="preset-select" onchange="selectPreset(this.value)"
+                            class="w-full bg-sleep-900/50 border border-sleep-600/30 rounded-xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-sleep-400/50">
+                        <option value="">None — use noise type above</option>
+                    </select>
+                    <p id="preset-desc" class="text-sleep-400 text-xs mt-2"></p>
+                </div>
+
+                <!-- Stereo Correlation -->
+                <div class="mb-8">
+                    <div class="flex justify-between items-center mb-3">
+                        <label class="text-sleep-200 text-sm font-medium">
+                            Stereo Correlation
+                            <span class="text-sleep-400 font-normal ml-2">ρ = 1 mono · 0 wide · negative out-of-phase</span>
+                        </label>
+                        <span class="text-white font-semibold" id="correlation-display">Auto</span>
+                    </div>
+                    <div class="flex items-center gap-4">
+                        <input type="range" id="correlation-slider" min="-1" max="1" step="0.05" value="0.3"
+                               class="flex-1" oninput="updateCorrelationDisplay(this.value)" disabled>
+                        <label class="flex items-center gap-2 text-sm text-sleep-200 cursor-pointer">
+                            <input type="checkbox" id="correlation-auto" checked
+                                   onchange="toggleCorrelationAuto(this.checked)"
+                                   class="w-4 h-4 accent-sleep-400">
+                            Auto
+                        </label>
+                    </div>
+                </div>
+
                 <!-- Duration Slider -->
                 <div class="mb-8">
                     <div class="flex justify-between items-center mb-3">
@@ -467,6 +501,9 @@
         let selectedAudience = 'baby';
         let selectedTexture = 'smooth';
         let selectedProfile = 'standard';
+        let selectedPreset = '';
+        let correlationAuto = true;
+        let presetDescriptions = {};
         let currentTaskId = null;
         let currentSeed = null;
         let eventSource = null;
@@ -474,7 +511,49 @@
         // Initialize
         document.addEventListener('DOMContentLoaded', function() {
             selectNoiseType('pink');
+            loadPresets();
         });
+
+        // Preset dropdown
+        async function loadPresets() {
+            try {
+                const response = await fetch('/presets');
+                presetDescriptions = await response.json();
+                const select = document.getElementById('preset-select');
+                for (const [id, desc] of Object.entries(presetDescriptions)) {
+                    const opt = document.createElement('option');
+                    opt.value = id;
+                    opt.textContent = id;
+                    opt.title = desc;
+                    select.appendChild(opt);
+                }
+            } catch (e) {
+                // Presets unavailable; the dropdown stays with the "None" option
+            }
+        }
+
+        function selectPreset(id) {
+            selectedPreset = id;
+            document.getElementById('preset-desc').textContent =
+                id && presetDescriptions[id] ? presetDescriptions[id] : '';
+        }
+
+        // Stereo correlation controls
+        function toggleCorrelationAuto(isAuto) {
+            correlationAuto = isAuto;
+            document.getElementById('correlation-slider').disabled = isAuto;
+            updateCorrelationDisplay(document.getElementById('correlation-slider').value);
+        }
+
+        function updateCorrelationDisplay(value) {
+            document.getElementById('correlation-display').textContent =
+                correlationAuto ? 'Auto' : `ρ = ${parseFloat(value).toFixed(2)}`;
+        }
+
+        function currentCorrelation() {
+            if (correlationAuto) return null;
+            return parseFloat(document.getElementById('correlation-slider').value);
+        }
 
         // Noise type selection
         function selectNoiseType(type) {
@@ -647,7 +726,9 @@
                         brown_variant: selectedBrownVariant,
                         audience: selectedAudience,
                         texture: selectedTexture,
-                        profile: selectedProfile
+                        profile: selectedProfile,
+                        preset: selectedPreset || null,
+                        correlation: currentCorrelation()
                     })
                 });
 

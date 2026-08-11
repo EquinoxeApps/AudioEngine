@@ -138,6 +138,13 @@ def index():
     return render_template('index.html')
 
 
+@app.route('/presets')
+def list_presets():
+    """Available spectral presets (id -> description)"""
+    from presets import PRESETS
+    return jsonify({pid: p['description'] for pid, p in PRESETS.items()})
+
+
 @app.route('/generate', methods=['POST'])
 def start_generation():
     """Start a new noise generation task"""
@@ -188,6 +195,29 @@ def start_generation():
     if noise_type != 'white':
         profile = 'standard'
 
+    # Handle preset (optional; overrides the legacy noise-type shaping)
+    preset = data.get('preset') or None
+    if preset is not None:
+        from presets import PRESETS
+        if preset not in PRESETS:
+            return jsonify({'error': f"Invalid preset. See /presets"}), 400
+        # Keep the noise family for metadata/drift; the preset drives shaping
+        noise_type = preset.split('_')[0]
+        if noise_type not in ['white', 'pink', 'brown']:
+            noise_type = 'white'
+
+    # Handle stereo correlation (optional; None = legacy/preset default)
+    correlation = data.get('correlation')
+    if correlation is not None and correlation != '':
+        try:
+            correlation = float(correlation)
+            if not (-1.0 <= correlation <= 1.0):
+                raise ValueError
+        except (ValueError, TypeError):
+            return jsonify({'error': 'Invalid correlation (must be -1.0 to 1.0)'}), 400
+    else:
+        correlation = None
+
     # Reap finished tasks older than the retention window so the dict can't grow forever
     with tasks_lock:
         now = datetime.now()
@@ -206,7 +236,7 @@ def start_generation():
 
         # Create task
         task_id = str(uuid.uuid4())
-        task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant, audience, texture, profile)
+        task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant, audience, texture, profile, preset, correlation)
         tasks[task_id] = task
 
     # Start background thread
