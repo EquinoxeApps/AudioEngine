@@ -785,7 +785,10 @@ class BabyNoiseEngineOptimized:
             if progress_callback:
                 progress_callback(stage, percent)
 
-        print(f"\nGenerating {self.duration_seconds/60:.1f} minutes of {self.noise_type} noise ({self.mode} mode)...")
+        what = (self.preset_id if self.mode == 'preset'
+                else self.match_name if self.mode == 'match'
+                else f'{self.noise_type} noise')
+        print(f"\nGenerating {self.duration_seconds/60:.1f} minutes of {what} ({self.mode} mode)...")
         print(f"Sample rate: {self.sample_rate} Hz, Bit depth: {self.bit_depth}-bit")
 
         # ================================================================
@@ -900,7 +903,7 @@ class BabyNoiseEngineOptimized:
 
 def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
                    stereo_width=None, brown_variant='classic', audience='baby', texture=None,
-                   profile='standard', seed=None, **engine_kwargs):
+                   profile='standard', seed=None, output=None, **engine_kwargs):
     """Main function to generate noise using optimized engine"""
 
     def progress_callback(stage, percent):
@@ -921,7 +924,7 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
         )
 
         prefix = 'baby' if audience == 'baby' else 'adult'
-        filename = f"{prefix}_{noise_type}_noise_{duration.replace(' ', '_')}_optimized.flac"
+        filename = output or f"{prefix}_{noise_type}_noise_{duration.replace(' ', '_')}_optimized.flac"
         engine.generate_and_save_optimized(filename, progress_callback if show_progress else None)
 
         return filename
@@ -1013,7 +1016,6 @@ if __name__ == "__main__":
     brown_variant = 'deep' if args.brown_deep else 'classic'
 
     engine_kwargs = {}
-    noise_type = args.noise or 'pink'
 
     if args.match:
         from match import load_match_target
@@ -1021,8 +1023,11 @@ if __name__ == "__main__":
                                    substring=args.match_file)
         print(f"Match target: {target.name}")
         engine_kwargs['match_target'] = target
+        noise_type = args.noise or 'white'
     elif args.preset:
         engine_kwargs['preset'] = args.preset
+        # Keep the noise family consistent with the preset for metadata/drift
+        noise_type = args.noise or args.preset.split('_')[0]
     elif args.slope is not None:
         engine_kwargs['spec'] = SpectrumSpec(
             slope_db_per_octave=args.slope,
@@ -1032,6 +1037,9 @@ if __name__ == "__main__":
             band_boosts=_parse_band_boosts(args.band_boost),
             hp_hz=args.hp,
         )
+        noise_type = args.noise or 'white'
+    else:
+        noise_type = args.noise or 'pink'
 
     if args.verify:
         from match import verify_engine_kwargs
@@ -1041,7 +1049,6 @@ if __name__ == "__main__":
                              target_lufs=args.lufs, **engine_kwargs)
         raise SystemExit(0)
 
-    output = args.output
     filename = main_optimized(
         noise_type=noise_type,
         duration=args.duration,
@@ -1054,10 +1061,8 @@ if __name__ == "__main__":
         seed=args.seed,
         target_lufs=args.lufs,
         correlation=args.correlation,
+        output=args.output,
         **engine_kwargs,
     )
     if filename:
-        if output:
-            os.replace(filename, output if output.endswith('.flac') else output + '.flac')
-            filename = output
         print(f"\nOptimized generation complete! Output: {filename}")
