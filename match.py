@@ -263,11 +263,16 @@ def _expectations(engine, engine_kwargs):
     if engine.mode == 'preset':
         from presets import PRESETS
         pdef = PRESETS[engine.preset_id]
-        spec = pdef['spec']
         # Presets are tuned so the *render* measures this slope (the nominal
         # spec slope is steeper where a plateau dilutes the analyzer's fit
         # range), so the slope check is always enforced for presets.
         slope = pdef.get('measured_slope')
+        if 'bands' in pdef:
+            # Band-curve preset: the source measurement is the target,
+            # exactly as in match mode.
+            bands = [(float(c), float(l)) for c, l in pdef['bands']]
+            return (bands, engine.target_lufs, corr, corr_bands, slope, LUFS_TOL)
+        spec = pdef['spec']
     else:  # spec
         spec = engine_kwargs['spec']
         slope = None

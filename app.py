@@ -288,7 +288,7 @@ class BabyNoiseEngineOptimized:
                 corr_bands = match_target.correlation_bands
             self.match_name = match_target.name
         elif preset is not None:
-            from presets import PRESETS
+            from presets import PRESETS, preset_gain_fn
             if preset not in PRESETS:
                 raise ValueError(f"Unknown preset: {preset}. "
                                  f"Available: {', '.join(sorted(PRESETS))}")
@@ -297,7 +297,7 @@ class BabyNoiseEngineOptimized:
             self.preset_id = preset
             # The noise family follows the preset (metadata, filenames)
             self.noise_type = preset.split('_')[0]
-            gain_fn = p['spec'].gain_db
+            gain_fn = preset_gain_fn(p)
             lufs_default = p['lufs']
             if corr is None:
                 corr = p.get('correlation', 0.0)
@@ -810,6 +810,9 @@ def _build_arg_parser():
                    help='index into an analyzer JSON array')
     p.add_argument('--match-file', default=None, metavar='SUBSTRING',
                    help='select array entry by filename substring')
+    p.add_argument('--save-preset', default=None, metavar='ID',
+                   help='with --match: snapshot the match target as a custom '
+                        'band-curve preset (presets_custom.json) and exit')
     # Verification
     p.add_argument('--verify', action='store_true',
                    help='closed-loop check: render 300 s, analyze, report vs target, '
@@ -834,11 +837,23 @@ if __name__ == "__main__":
 
     if args.list_presets:
         from presets import PRESETS
-        for pid, p in sorted(PRESETS.items()):
-            print(f"{pid:16s} {p['description']}")
+        by_family = {}
+        for pid in sorted(PRESETS):
+            by_family.setdefault(pid.split('_')[0], []).append(pid)
+        extras = sorted(set(by_family) - {'white', 'pink', 'brown'})
+        for fam in ('white', 'pink', 'brown', *extras):
+            if fam not in by_family:
+                continue
+            print(f"{fam}:")
+            for pid in by_family[fam]:
+                print(f"  {pid:20s} {PRESETS[pid]['description']}")
         raise SystemExit(0)
 
     engine_kwargs = {}
+
+    if args.save_preset and not args.match:
+        print("error: --save-preset requires --match")
+        raise SystemExit(2)
 
     if args.match:
         from match import load_match_target
@@ -847,6 +862,12 @@ if __name__ == "__main__":
         print(f"Match target: {target.name}")
         engine_kwargs['match_target'] = target
         noise_type = args.noise or 'white'
+        if args.save_preset:
+            from presets import save_custom_preset, preset_entry_from_match
+            save_custom_preset(args.save_preset, preset_entry_from_match(target))
+            print(f"Saved custom preset {args.save_preset!r} (from {target.name}) "
+                  "to presets_custom.json")
+            raise SystemExit(0)
     elif args.preset:
         engine_kwargs['preset'] = args.preset
         # Keep the noise family consistent with the preset for metadata

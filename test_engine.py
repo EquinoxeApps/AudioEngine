@@ -259,6 +259,146 @@ class TestNoiseTypeAliases(unittest.TestCase):
                 BabyNoiseEngineOptimized(noise_type='pink', duration_str='2 sec', **kw)
 
 
+class TestBandCurvePresets(unittest.TestCase):
+    """Presets may carry measured 'bands' instead of a parametric 'spec'."""
+
+    def _bands_entry(self, level=-40.0):
+        return {'bands': [[c, level] for c in THIRD_OCTAVE_CENTERS],
+                'lufs': -16.0, 'correlation': 0.3, 'measured_slope': -3.0,
+                'description': 'unit test'}
+
+    def test_preset_gain_fn_from_bands(self):
+        from presets import preset_gain_fn
+        fn = preset_gain_fn(self._bands_entry())
+        g = fn(np.array([500.0, 1000.0, 2000.0]))
+        # Flat band levels -> -3 dB/oct PSD tilt, anchored 0 dB at 1 kHz
+        self.assertAlmostEqual(g[1], 0.0, places=6)
+        self.assertAlmostEqual(g[2] - g[1], -3.0103, places=1)
+        self.assertAlmostEqual(g[1] - g[0], -3.0103, places=1)
+
+    def test_preset_gain_fn_from_spec(self):
+        from presets import preset_gain_fn
+        spec = SpectrumSpec(slope_db_per_octave=-6.0, hp_hz=0.0)
+        fn = preset_gain_fn({'spec': spec})
+        g = fn(np.array([1000.0, 2000.0]))
+        self.assertAlmostEqual(g[0], 0.0, places=6)
+        self.assertAlmostEqual(g[1] - g[0], -6.0, places=3)
+
+    def test_bands_preset_renders_and_expectations_use_source_bands(self):
+        from unittest import mock
+        from app import BabyNoiseEngineOptimized
+        from match import _expectations
+        entry = self._bands_entry()
+        with mock.patch.dict('presets.PRESETS', {'unit_test_bands': entry}):
+            e = BabyNoiseEngineOptimized(preset='unit_test_bands',
+                                         duration_str='2 sec', seed=3)
+            self.assertEqual(e.mode, 'preset')
+            self.assertEqual(e.preset_id, 'unit_test_bands')
+            self.assertEqual(e.target_lufs, -16.0)
+            bands, lufs, *_ = _expectations(e, {'preset': 'unit_test_bands'})
+            self.assertEqual(bands, [(float(c), -40.0)
+                                     for c in THIRD_OCTAVE_CENTERS])
+            self.assertEqual(lufs, -16.0)
+            with tempfile.TemporaryDirectory() as td:
+                p = os.path.join(td, 'b.flac')
+                e.generate_and_save_optimized(p)
+                self.assertTrue(os.path.exists(p))
+
+
+class TestDedupeCriteria(unittest.TestCase):
+    """mine_presets same-master / coverage criteria (pure functions)."""
+
+    def _bands(self, levels):
+        return [(c, l) for c, l in zip(THIRD_OCTAVE_CENTERS, levels)]
+
+    def test_band_rms_ignores_broadband_offset(self):
+        from mine_presets import band_rms_db
+        a = self._bands([-30.0] * 31)
+        b = self._bands([-25.0] * 31)  # same shape, +5 dB
+        self.assertAlmostEqual(band_rms_db(a, b), 0.0, places=6)
+
+    def test_same_master(self):
+        from mine_presets import same_master
+        a = self._bands([-30.0 - 0.5 * i for i in range(31)])
+        shifted = self._bands([-25.0 - 0.5 * i for i in range(31)])
+        self.assertTrue(same_master(a, -6.0, shifted, -6.2))     # offset only
+        self.assertFalse(same_master(a, -6.0, shifted, -7.0))    # slope differs
+        tilted = self._bands([-30.0 - 0.5 * i - 0.4 * i for i in range(31)])
+        self.assertFalse(same_master(a, -6.0, tilted, -6.0))     # shape differs
+
+    def test_covered_by_preset_rho_gate(self):
+        from mine_presets import covered_by_preset
+        a = self._bands([-30.0] * 31)
+        ref = {'bands': self._bands([-35.0] * 31), 'slope': -6.0, 'corr': 0.5}
+        cov, det = covered_by_preset(a, -6.1, 0.55, ref)
+        self.assertTrue(cov)
+        cov, det = covered_by_preset(a, -6.1, 0.8, ref)  # rho 0.3 off -> not covered
+        self.assertFalse(cov)
+        self.assertAlmostEqual(det['corr_delta'], 0.3, places=6)
+
+
+class TestCustomPresets(unittest.TestCase):
+    def _entry(self, lufs=-16.0):
+        return {'bands': [[c, -40.0] for c in THIRD_OCTAVE_CENTERS],
+                'lufs': lufs, 'correlation': 0.2,
+                'correlation_bands': [0.2, 0.2, 0.2],
+                'measured_slope': -3.0, 'description': 'unit test custom'}
+
+    def test_lufs_clamp_policy(self):
+        from presets import clamp_preset_lufs
+        self.assertEqual(clamp_preset_lufs(-16.0), (-16.0, None))
+        self.assertEqual(clamp_preset_lufs(-22.0), (-22.0, None))
+        v, note = clamp_preset_lufs(-27.0)
+        self.assertEqual(v, -18.0)
+        self.assertIn('clamped', note)
+        v, note = clamp_preset_lufs(-10.0)
+        self.assertEqual(v, -12.5)
+        self.assertIn('clamped', note)
+
+    def test_save_load_render_roundtrip(self):
+        from unittest import mock
+        from presets import save_custom_preset, load_custom_presets
+        from app import BabyNoiseEngineOptimized
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'presets_custom.json')
+            save_custom_preset('unit_custom', self._entry(), path=path)
+            loaded = load_custom_presets(path)
+            self.assertIn('unit_custom', loaded)
+            self.assertEqual(loaded['unit_custom']['lufs'], -16.0)
+            # renders through the normal preset path
+            with mock.patch.dict('presets.PRESETS', loaded):
+                e = BabyNoiseEngineOptimized(preset='unit_custom',
+                                             duration_str='2 sec', seed=1)
+                self.assertEqual(e.mode, 'preset')
+                e.generate_and_save_optimized(os.path.join(td, 'c.flac'))
+
+    def test_save_rejects_builtin_and_bad_ids(self):
+        from presets import save_custom_preset
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'presets_custom.json')
+            with self.assertRaises(ValueError):
+                save_custom_preset('white_dark', self._entry(), path=path)
+            with self.assertRaises(ValueError):
+                save_custom_preset('Bad ID!', self._entry(), path=path)
+
+    def test_preset_entry_from_match_clamps_quiet_sources(self):
+        from presets import preset_entry_from_match
+        from match import target_from_result
+        result = {
+            'file': 'quiet.mp3',
+            'loudness': {'lufs_integrated': -27.0},
+            'stereo_correlation': {'broadband': 0.9, 'low': 1.0, 'mid': 0.9, 'high': 0.8},
+            'spectral': {'slope_db_per_octave': -11.0},
+            'third_octave_bands': [{'center_hz': c, 'level_dbfs': -60.0}
+                                   for c in THIRD_OCTAVE_CENTERS],
+        }
+        entry = preset_entry_from_match(target_from_result(result))
+        self.assertEqual(entry['lufs'], -18.0)
+        self.assertIn('clamped', entry['description'])
+        self.assertEqual(entry['correlation_bands'], [1.0, 0.9, 0.8])
+        self.assertEqual(len(entry['bands']), 31)
+
+
 class TestMatchParsing(unittest.TestCase):
     def _write(self, obj):
         fd, path = tempfile.mkstemp(suffix='.json')
