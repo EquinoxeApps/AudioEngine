@@ -33,7 +33,7 @@
   20000.0   -114.2    -109.2   +2.00   3.0  OK  floor(cap)
 broadband level offset (50Hz-8k median): +3.03 dB
 LUFS delta: -0.06 (OK)
-broadband correlation delta: -0.024 (OK)
+broadband correlation delta: -0.002 (OK)
 band correlations (measured/target): low +0.57/+0.57, mid +0.55/+0.55, high +0.55/+0.54
 slope delta: -0.01 dB/oct (OK)
 RESULT: PASS

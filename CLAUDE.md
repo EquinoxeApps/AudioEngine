@@ -178,7 +178,10 @@ products, each inside the envelope of what succeeds in the corpus.
   pivoting at 1 kHz; low/HF shelf shifts ±1/3 octave as smooth gain ramps;
   2-3 log-frequency Gaussian ripples ≤ ±1.5 dB (Q 0.7-1.2, 60 Hz-6 kHz);
   LUFS ±1.5 (clamped to the family envelope, itself inside [-21, -12.5]);
-  broadband and per-band ρ ±0.15 (per-band structure preserved, [-1, 1]).
+  per-band ρ ±0.15 (per-band structure preserved, [-1, 1]); broadband ρ is
+  not sampled - it is derived from the per-band targets by energy weighting
+  (the analyzer's measured broadband is the energy-weighted mean of the
+  per-band correlations).
 - Family envelope (generated `envelopes.py`, from `mine_presets.py
   --emit-envelopes`): the tilt is clamped so the predicted fitted slope of
   the sampled curve never leaves its family's corpus slope bounds, even at

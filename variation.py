@@ -101,6 +101,33 @@ def predict_fitted_slope(curve_fn, lo=FIT_RANGE_HZ[0], hi=FIT_RANGE_HZ[1]):
     return float(slope * 10.0 * np.log10(2.0))
 
 
+def derived_broadband_corr(curve_fn, corr_bands, sample_rate=48000):
+    """Analyzer-facing broadband rho for per-band correlation targets.
+
+    The analyzer measures broadband rho as the plain L/R correlation, which
+    is physically the energy-weighted mean of the per-band correlations:
+    rho_bb = sum(E_b * rho_b) / sum(E_b), where E_b is the sampled curve's
+    energy through the analyzer's 4th-order Butterworth bandpasses
+    (sosfiltfilt, so a |H|^4 power response) on (20,250) / (250,4000) /
+    (4000, 0.95*nyq). For steep spectra the low band dominates, so measured
+    broadband sits near rho_low - sampling broadband independently of the
+    per-band targets would gate against a physically inconsistent value.
+    """
+    from scipy.signal import butter, freqz
+    nyq = sample_rate / 2.0
+    f = np.logspace(np.log10(10.0), np.log10(nyq), 8192)
+    psd = 10.0 ** (np.asarray(curve_fn(f), dtype=np.float64) / 10.0)
+    num = den = 0.0
+    for rho, (lo, hi) in zip(corr_bands, ((20.0, 250.0), (250.0, 4000.0),
+                                          (4000.0, nyq * 0.95))):
+        b, a = butter(4, [lo, min(hi, nyq * 0.99)], btype='band', fs=sample_rate)
+        _, h = freqz(b, a, worN=f, fs=sample_rate)
+        e = float(np.sum(np.abs(h) ** 4 * psd))
+        num += e * rho
+        den += e
+    return num / den if den > 0 else 0.0
+
+
 def _local_slope(curve_fn, f_lo, f_hi):
     """Local dB/oct slope of a gain curve between two frequencies."""
     g = curve_fn(np.array([f_lo, f_hi]))
@@ -135,7 +162,9 @@ def sample_variation(preset_id, seed, vary):
       curve_fn:      base preset curve + stored correction + perturbation
                      (dB, 0 dB-anchored at 1 kHz)
       lufs:          analyzer-facing loudness target (envelope-clamped)
-      corr:          broadband rho target
+      corr:          broadband rho target (derived from the per-band targets
+                     by energy weighting when the preset has per-band
+                     structure; sampled independently otherwise)
       corr_bands:    (low, mid, high) rho targets, or None if the preset
                      carries no per-band structure
       expected_bands: sampled curve as 1/3-octave band levels [(hz, level)]
@@ -223,14 +252,21 @@ def sample_variation(preset_id, seed, vary):
         return shaped(freqs, tilt=tilt)
 
     lufs = min(max(p['lufs'] + lufs_delta, env['lufs'][0]), env['lufs'][1])
-    corr = min(max(p.get('correlation', 0.0) + corr_deltas[0], -1.0), 1.0)
-    corr = min(max(corr, env['corr'][0]), env['corr'][1])
     base_bands = p.get('correlation_bands')
     if base_bands is not None:
         corr_bands = tuple(min(max(float(b) + float(d), -1.0), 1.0)
                            for b, d in zip(base_bands, corr_deltas[1:]))
+        # Broadband is DERIVED from the per-band targets (energy-weighted),
+        # not sampled: the analyzer's measured broadband is the
+        # energy-weighted mean of the per-band correlations, so an
+        # independently drawn broadband target would be physically
+        # inconsistent with a perfect render. corr_deltas[0] is still drawn
+        # (unused) to keep the sub-stream - and the render bytes - unchanged.
+        corr = derived_broadband_corr(curve_fn, corr_bands)
     else:
         corr_bands = None
+        corr = min(max(p.get('correlation', 0.0) + corr_deltas[0], -1.0), 1.0)
+        corr = min(max(corr, env['corr'][0]), env['corr'][1])
 
     centers = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
     if 'bands' in p:

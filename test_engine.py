@@ -465,6 +465,7 @@ class TestVariation(unittest.TestCase):
 
     def test_lufs_and_corr_clamps(self):
         from envelopes import FAMILY_ENVELOPES
+        from presets import PRESETS
         from variation import sample_variation
         for pid in ('white_dark', 'pink_classic_deep', 'brown_standard',
                     'brown_lounge', 'white_velvet'):
@@ -473,11 +474,36 @@ class TestVariation(unittest.TestCase):
                 _, lufs, corr, cb, _ = sample_variation(pid, seed, 1.0)
                 self.assertGreaterEqual(lufs, env['lufs'][0] - 1e-9)
                 self.assertLessEqual(lufs, env['lufs'][1] + 1e-9)
-                self.assertGreaterEqual(corr, max(env['corr'][0], -1.0) - 1e-9)
-                self.assertLessEqual(corr, min(env['corr'][1], 1.0) + 1e-9)
+                if PRESETS[pid].get('correlation_bands') is not None:
+                    # Broadband is derived (energy-weighted mean of the bands)
+                    self.assertGreaterEqual(corr, min(cb) - 1e-9)
+                    self.assertLessEqual(corr, max(cb) + 1e-9)
+                else:
+                    self.assertGreaterEqual(corr, max(env['corr'][0], -1.0) - 1e-9)
+                    self.assertLessEqual(corr, min(env['corr'][1], 1.0) + 1e-9)
                 if cb is not None:
                     for r in cb:
                         self.assertTrue(-1.0 <= r <= 1.0)
+
+    def test_derived_broadband_corr(self):
+        """Derived broadband rho is an energy-weighted mean of the per-band
+        targets: within [min, max] of the bands, and near rho_low for steep
+        spectra (the low band dominates the energy)."""
+        from presets import PRESETS
+        from variation import sample_variation
+        banded = [pid for pid in ('pink_classic_deep', 'pink_cradle', 'pink_deep',
+                                  'brown_healing', 'brown_depths', 'white_velvet',
+                                  'white_airy', 'white_drift')]
+        for pid in banded:
+            for seed in range(20):
+                _, _, corr, cb, _ = sample_variation(pid, seed, 0.5)
+                self.assertIsNotNone(cb, pid)
+                self.assertGreaterEqual(corr, min(cb) - 1e-9, f'{pid} seed {seed}')
+                self.assertLessEqual(corr, max(cb) + 1e-9, f'{pid} seed {seed}')
+                # steep spectra (slope < -8): low band dominates the energy
+                if PRESETS[pid]['measured_slope'] < -8.0:
+                    self.assertLessEqual(abs(corr - cb[0]), abs(corr - cb[2]),
+                                         f'{pid} seed {seed}')
 
     def test_vary_rejected_with_spec_and_match(self):
         from app import BabyNoiseEngineOptimized
