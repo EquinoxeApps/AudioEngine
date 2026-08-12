@@ -38,13 +38,14 @@ ADMIN_TOKEN = os.environ.get('CLEANUP_TOKEN')
 
 class GenerationTask:
     """Represents a noise generation task"""
-    def __init__(self, task_id, noise_type, duration_minutes, seed, preset=None, correlation=None):
+    def __init__(self, task_id, noise_type, duration_minutes, seed, preset=None, correlation=None, vary=0.0):
         self.task_id = task_id
         self.noise_type = noise_type
         self.duration_minutes = duration_minutes
         self.seed = seed
         self.preset = preset
         self.correlation = correlation
+        self.vary = vary
         self.progress = 0
         self.status = 'pending'  # pending, generating, complete, error
         self.filename = None
@@ -59,6 +60,7 @@ class GenerationTask:
             'seed': self.seed,
             'preset': self.preset,
             'correlation': self.correlation,
+            'vary': self.vary,
             'progress': self.progress,
             'status': self.status,
             'filename': self.filename,
@@ -84,7 +86,8 @@ def generate_noise_worker(task_id):
         # Generate unique filename
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         base = task.preset or task.noise_type
-        filename = f"{base}_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
+        vary_tag = f"_vary{int(round(task.vary * 100))}" if task.vary > 0 else ""
+        filename = f"{base}_{task.duration_minutes}min{vary_tag}_seed{task.seed}_{timestamp}.flac"
         filepath = os.path.join(OUTPUTS_DIR, filename)
 
         # Create engine and generate
@@ -96,7 +99,8 @@ def generate_noise_worker(task_id):
             bit_depth=24,
             seed=task.seed,
             preset=task.preset,
-            correlation=task.correlation
+            correlation=task.correlation,
+            vary=task.vary
         )
 
         engine.generate_and_save_optimized(filepath, progress_callback)
@@ -179,6 +183,15 @@ def start_generation():
     else:
         correlation = None
 
+    # Handle spectral variation amount (0 = exact preset)
+    vary = data.get('vary') or 0.0
+    try:
+        vary = float(vary)
+        if not (0.0 <= vary <= 1.0):
+            raise ValueError
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Invalid vary (must be 0.0 to 1.0)'}), 400
+
     # Reap finished tasks older than the retention window so the dict can't grow forever
     with tasks_lock:
         now = datetime.now()
@@ -197,7 +210,7 @@ def start_generation():
 
         # Create task
         task_id = str(uuid.uuid4())
-        task = GenerationTask(task_id, noise_type, duration_minutes, seed, preset, correlation)
+        task = GenerationTask(task_id, noise_type, duration_minutes, seed, preset, correlation, vary)
         tasks[task_id] = task
 
     # Start background thread

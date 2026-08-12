@@ -20,6 +20,8 @@ AudioEngine/
 ├── spectrum.py         # Parametric spectral core (see below)
 ├── match.py            # Match mode + closed-loop verification
 ├── presets.py          # Preset catalog (7 parametric + mined band-curve entries)
+├── variation.py        # Seeded spectral variation (--vary): sample_variation
+├── envelopes.py        # Generated per-family variation envelopes (mine_presets.py)
 ├── mine_presets.py     # Dev tool: cluster corpus into masters, emit band-curve presets
 ├── fit_presets.py      # Dev tool: grid-fit preset params to cluster medians
 ├── verify.py           # `python verify.py ...` == `python app.py --verify ...`
@@ -162,6 +164,49 @@ python app.py --match analysis.json --match-file "substring" --save-preset brown
 Custom presets appear in `--list-presets` and the web dropdown like any
 other and verify with `verify.py --preset <id>`.
 
+## Variation mode (`--vary`)
+
+`--vary <0-1>` (presets only, built-in and custom) lets the seed perturb the
+spectral target itself, so N renders of one preset are N measurably distinct
+products, each inside the envelope of what succeeds in the corpus.
+
+- `sample_variation(preset_id, seed, vary)` in `variation.py` is the single
+  source of truth: a pure function returning
+  `(curve_fn, lufs, corr, corr_bands, expected_bands)`, used by both the
+  engine and the verifier — the target is reconstructable without rendering.
+- Perturbation model (bounds at vary = 1, scaled linearly): tilt ±2 dB/oct
+  pivoting at 1 kHz; low/HF shelf shifts ±1/3 octave as smooth gain ramps;
+  2-3 log-frequency Gaussian ripples ≤ ±1.5 dB (Q 0.7-1.2, 60 Hz-6 kHz);
+  LUFS ±1.5 (clamped to the family envelope, itself inside [-21, -12.5]);
+  broadband and per-band ρ ±0.15 (per-band structure preserved, [-1, 1]).
+- Family envelope (generated `envelopes.py`, from `mine_presets.py
+  --emit-envelopes`): the tilt is clamped so the predicted fitted slope of
+  the sampled curve never leaves its family's corpus slope bounds, even at
+  vary = 1 from an edge preset. Slope prediction mirrors the analyzer
+  (PSD-domain fit, 40 Hz-16 kHz, codec-knee backoff).
+- Composition order: base preset curve → stored correction → perturbation.
+  **Varied curves get no stored corrections** (their fingerprints are
+  unique; storing would grow corrections.json unboundedly). A varied
+  `--verify` band failure is a composition bug, not something to patch.
+- Codec-floor caps of band-curve presets stay ceilings under perturbation
+  (down only, never up).
+
+Determinism contract:
+
+1. Same preset + seed + vary → bit-identical file.
+2. `--vary 0` or omitted → bit-identical to today's behavior (the audio RNG
+   stream is untouched; variation draws come from a separate SHA-256
+   sub-stream `seed|vary|preset_id`).
+3. `--vary` with `--match` or `--slope` is an error (exact reproduction and
+   parametric mode don't variate).
+4. Filenames and FLAC metadata record the amount: `..._vary30_...`,
+   `Vary: 0.30` in `COMMENT`.
+
+Acceptance: 9/9 closed-loop PASS at vary 0.5 (3 seeds × white_dark /
+pink_classic_deep / brown_standard), renders pairwise-distinct (>1.0 dB
+band RMS, i.e. different masters by the deduper's criterion) — see
+VERIFICATION_REPORT.md.
+
 ## Match mode
 
 ```bash
@@ -207,6 +252,8 @@ python app.py                                  # 30 min pink (pink_textbook alia
 python app.py --noise white                    # white_dark alias
 python app.py --noise brown --duration '2 hours'
 python app.py --preset pink_deep --seed 12345
+python app.py --preset brown_standard --vary 0.5 --seed 7   # seeded variation
+python app.py --verify --preset brown_standard --vary 0.5 --seed 7
 python app.py --list-presets
 python app.py --slope -8 --plateau 100 --lowpass-knee 2000 --lowpass-order 4 \
     --band-boost 432:2.5:1 --correlation 0.3

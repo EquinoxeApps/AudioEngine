@@ -243,6 +243,19 @@
                     <p id="preset-desc" class="text-sleep-400 text-xs mt-2"></p>
                 </div>
 
+                <!-- Spectral Variation (shown when a preset is selected) -->
+                <div id="variation-section" class="mb-8 hidden">
+                    <div class="flex justify-between items-center mb-3">
+                        <label class="text-sleep-200 text-sm font-medium">
+                            Variation
+                            <span class="text-sleep-400 font-normal ml-2">0% = exact preset · the seed also perturbs the spectrum, within market-proven bounds</span>
+                        </label>
+                        <span class="text-white font-semibold" id="variation-display">0%</span>
+                    </div>
+                    <input type="range" id="variation-slider" min="0" max="100" step="5" value="0"
+                           class="w-full" oninput="updateVariationDisplay(this.value)">
+                </div>
+
                 <!-- Stereo Correlation -->
                 <div class="mb-8">
                     <div class="flex justify-between items-center mb-3">
@@ -470,12 +483,23 @@
             selectedPreset = id;
             document.getElementById('preset-desc').textContent =
                 id && presetDescriptions[id] ? presetDescriptions[id] : '';
+            // Variation slider only applies to presets
+            document.getElementById('variation-section').classList.toggle('hidden', !id);
             // A preset is the primary control: deselect the noise-type quick picks
             if (id) {
                 document.querySelectorAll('.noise-card').forEach(card => {
                     card.classList.remove('selected');
                 });
             }
+        }
+
+        // Spectral variation control
+        function updateVariationDisplay(value) {
+            document.getElementById('variation-display').textContent = `${parseInt(value)}%`;
+        }
+
+        function currentVary() {
+            return parseInt(document.getElementById('variation-slider').value) / 100;
         }
 
         // Stereo correlation controls
@@ -503,6 +527,7 @@
             selectedPreset = '';
             document.getElementById('preset-select').value = '';
             document.getElementById('preset-desc').textContent = '';
+            document.getElementById('variation-section').classList.add('hidden');
 
             // Update UI
             document.querySelectorAll('.noise-card').forEach(card => {
@@ -592,7 +617,8 @@
                         duration: duration,
                         seed: seed,
                         preset: selectedPreset || null,
-                        correlation: currentCorrelation()
+                        correlation: currentCorrelation(),
+                        vary: selectedPreset ? currentVary() : 0
                     })
                 });
 

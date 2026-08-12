@@ -115,6 +115,47 @@ preset-format change — no regression:
 | brown_standard | 0.68 | 0.11 | +0.07 | 0.000 | +0.05 | 0 | PASS |
 | brown_abyss | 0.06 | 0.02 | +0.22 | +0.006 | −0.09 | 0 | PASS |
 
+## Variation mode acceptance (2026-08-13) — `--vary 0.5`, 3 seeds × 3 presets
+
+Every render is a 300 s closed-loop verification against the *sampled* target
+reconstructed by `sample_variation` (no rendering needed to know the target;
+standard tolerances; varied renders get no correction passes). Per-band
+tables: `report/vary_<preset>_<seed>.txt`; driver: `vary_acceptance_run.py`.
+
+| Preset | seed | max band Δ 50 Hz–8k | edges | LUFS Δ | ρ Δ | slope Δ | result |
+|---|---|---|---|---|---|---|---|
+| white_dark | 1 | 0.44 | 0.40 | +0.08 | 0.000 | −0.08 | PASS |
+| white_dark | 3 | 0.49 | 0.24 | +0.09 | +0.002 | −0.07 | PASS |
+| white_dark | 19 | 0.47 | 0.31 | +0.02 | +0.005 | −0.06 | PASS |
+| pink_classic_deep | 1 | 0.15 | 0.20 | −0.06 | −0.055 | 0.00 | PASS |
+| pink_classic_deep | 3 | 0.12 | 0.32 | −0.06 | +0.022 | 0.00 | PASS |
+| pink_classic_deep | 4 | 0.12 | 1.22 | −0.06 | −0.024 | −0.01 | PASS |
+| brown_standard | 1 | 0.62 | 0.20 | +0.06 | −0.001 | −0.01 | PASS |
+| brown_standard | 2 | 0.63 | 0.13 | +0.06 | 0.000 | −0.02 | PASS |
+| brown_standard | 5 | 0.61 | 0.14 | +0.05 | 0.000 | −0.02 | PASS |
+
+**9/9 PASS, zero correction passes.** Distinctness — pairwise band-curve RMS
+(50 Hz–8 kHz, offset-aligned, `mine_presets.band_rms_db`) between the three
+measured renders of each preset; all pairs exceed the 1.0 dB same-master
+threshold, i.e. the deduper would class them as different masters:
+
+- white_dark: 2.12 / 1.59 / 3.59 dB
+- pink_classic_deep: 1.75 / 3.31 / 2.26 dB
+- brown_standard: 2.51 / 3.91 / 1.42 dB
+
+Envelope enforcement: `brown_abyss --vary 1.0`, seeds 3/17/42/101/9001 —
+sampled fitted slopes −16.90, −16.90, −16.90, −16.90, −16.75, all inside the
+brown envelope [−16.90, −8.62] (brown_abyss sits on the envelope floor, so
+darkening tilts clamp to the boundary). Property test in `test_engine.py`
+covers 20 seeds × 3 edge presets.
+
+Implementation notes found during acceptance: the analyzer's fitted slope is
+PSD-domain over 40 Hz–16 kHz with codec-knee backoff — `predict_fitted_slope`
+mirrors it exactly (validated within ±0.16 dB/oct against all 24 presets'
+measured slopes), and band-curve presets keep their source bands' codec-floor
+caps as ceilings under perturbation (perturbation may push a capped region
+down, never up).
+
 ## Match mode — competitor reproductions
 
 One file per source JSON, `--match` with substring/index selection.
@@ -187,5 +228,6 @@ RESULT: PASS
 .venv/Scripts/python.exe final_verification.py     # preset + match closed loops, writes report/
 .venv/Scripts/python.exe mine_presets.py           # corpus clustering -> report/catalog_mining.md
 .venv/Scripts/python.exe tune_presets.py           # preset measured-slope check vs clusters
+.venv/Scripts/python.exe vary_acceptance_run.py    # --vary acceptance: 9 renders + distinctness
 .venv/Scripts/python.exe -m unittest test_engine   # unit tests
 ```
