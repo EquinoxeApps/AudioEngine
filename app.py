@@ -298,7 +298,9 @@ class BabyNoiseEngineOptimized:
             # The noise family follows the preset (metadata, filenames)
             self.noise_type = preset.split('_')[0]
             gain_fn = preset_gain_fn(p)
-            lufs_default = p['lufs']
+            # render_lufs_offset compensates the analyzer-vs-engine meter bias
+            # seen on extreme sub-heavy content (the gate checks 'lufs').
+            lufs_default = p['lufs'] + p.get('render_lufs_offset', 0.0)
             if corr is None:
                 corr = p.get('correlation', 0.0)
             if corr_bands is None:

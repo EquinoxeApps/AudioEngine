@@ -443,12 +443,23 @@
                 const response = await fetch('/presets');
                 presetDescriptions = await response.json();
                 const select = document.getElementById('preset-select');
+                // Group into per-family optgroups (id prefix before '_')
+                const groups = {};
                 for (const [id, desc] of Object.entries(presetDescriptions)) {
-                    const opt = document.createElement('option');
-                    opt.value = id;
-                    opt.textContent = id;
-                    opt.title = desc;
-                    select.appendChild(opt);
+                    const fam = id.split('_')[0];
+                    (groups[fam] = groups[fam] || []).push([id, desc]);
+                }
+                for (const fam of Object.keys(groups).sort()) {
+                    const og = document.createElement('optgroup');
+                    og.label = fam.charAt(0).toUpperCase() + fam.slice(1);
+                    for (const [id, desc] of groups[fam]) {
+                        const opt = document.createElement('option');
+                        opt.value = id;
+                        opt.textContent = id;
+                        opt.title = desc;
+                        og.appendChild(opt);
+                    }
+                    select.appendChild(og);
                 }
             } catch (e) {
                 // Presets unavailable; the dropdown stays with the "None" option

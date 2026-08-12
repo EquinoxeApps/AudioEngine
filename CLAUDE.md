@@ -19,7 +19,8 @@ AudioEngine/
 ├── app.py              # Core engine (two-pass render, LUFS, limiter, fades, CLI)
 ├── spectrum.py         # Parametric spectral core (see below)
 ├── match.py            # Match mode + closed-loop verification
-├── presets.py          # Named preset library (competitor-cluster derived)
+├── presets.py          # Preset catalog (7 parametric + mined band-curve entries)
+├── mine_presets.py     # Dev tool: cluster corpus into masters, emit band-curve presets
 ├── fit_presets.py      # Dev tool: grid-fit preset params to cluster medians
 ├── verify.py           # `python verify.py ...` == `python app.py --verify ...`
 ├── final_verification.py  # Full verification suite, writes report/
@@ -91,12 +92,13 @@ Output is stationary by construction. 48 kHz / 24-bit stereo FLAC, 1 min -
 
 ## Presets
 
-Derived from 30 analyzed top-performing YouTube noise videos:
+Derived from 32 analyzed top-performing YouTube noise videos:
 `fit_presets.py` grid-fits cluster median band profiles for starting
 parameters, then `tune_presets.py` refines them with the analyzer in the
-loop so each preset measures like its cluster. Nominal spec slopes are
-steeper than measured where a plateau dilutes the analyzer's fit range;
-"measures" is the analyzer-fitted slope of the render.
+loop so each preset measures like its cluster; `mine_presets.py` adds one
+band-curve preset per additional distinct master in the corpus. Nominal
+spec slopes are steeper than measured where a plateau dilutes the
+analyzer's fit range; "measures" is the analyzer-fitted slope of the render.
 
 Presets are the only product: a bare noise family is just an alias for one
 of them (`NOISE_PRESET_ALIASES` in `app.py`):
@@ -107,15 +109,58 @@ of them (`NOISE_PRESET_ALIASES` in `app.py`):
 | `pink` | `pink_textbook` |
 | `brown` | `brown_standard` |
 
-| Preset id | Measures (dB/oct) | Knee | LUFS | rho | Character |
-|---|---|---|---|---|---|
-| `white_classic` | ~-1.2 | 2.5k o3 | -14 | 0.0 | Bright full-spectrum static |
-| `white_dark` | ~-8.0 | none | -14 | 0.2 | What most "white noise" videos actually are |
-| `pink_textbook` | ~-4.6 | 2k o2 | -14 | 0.5 | ADHD/Pomodoro cluster |
-| `pink_deep` | ~-14.2 | 1k o3 | -17 | 0 / high -0.8 | Soothing/thick cluster |
-| `pink_warm_432` | ~-6.8 | none | -14.6 | 0.0 | +2.5 dB peak at 432 Hz (Q=1) |
-| `brown_standard` | ~-10.8 | 2k o2 | -16 | 0.55 | Classic house curve |
-| `brown_abyss` | ~-16.9 | 1k o3 | -16 | 0.35 | Depths/deep-focus cluster |
+| Preset id | Measures (dB/oct) | LUFS | rho | Character |
+|---|---|---|---|---|
+| `white_classic` † | ~-1.2 | -14 | 0.0 | Bright full-spectrum static |
+| `white_dark` † | ~-8.0 | -14 | 0.2 | What most "white noise" videos actually are |
+| `white_airy` | -8.8 | -17.7 | 0.01 | Fully wide, dark mids, HF rise above 10 kHz |
+| `white_balanced` | -4.9 | -14.9 | 0.52 | Halfway white↔pink; study/focus house sound |
+| `white_drift` | -8.0 | -14.0 | 0.37 | Dark white with a 16-20 kHz air lift |
+| `white_rumble` | -11.0 | -13.0 | 0.36 | Brown-dark "white", strong 40-63 Hz resonant peak |
+| `white_soft` | -6.5 | -14.0 | 0.04 | Wide and soft, ragged mids, -59 dBFS HF shelf |
+| `white_star` | -8.0 | -14.0 | 0.14 | Dark white with a -70 dBFS HF floor |
+| `white_velvet` | +1.5 | -18 ‡ | 0.53 | "Deep white": rising low end into a 250-400 Hz hump |
+| `pink_textbook` † | ~-4.6 | -14 | 0.5 | ADHD/Pomodoro cluster |
+| `pink_deep` † | ~-14.2 | -17 | 0 / high -0.8 | Soothing/thick cluster |
+| `pink_warm_432` † | ~-6.8 | -14.6 | 0.0 | +2.5 dB peak at 432 Hz (Q=1) |
+| `pink_classic_deep` | -9.9 | -17.0 | 0.56 | The big-channel default deep pink |
+| `pink_cradle` | -5.7 | -21.1 | 0.85 | Near-mono, low end rolled off below ~80 Hz |
+| `pink_mono` | -9.2 | -20.2 | 1.0 | Mono, textbook-clean power law |
+| `pink_static_bed` | -6.3 | -18.0 | 0.0 | Plateau to 160 Hz, cliff, flat -51 dBFS bed to 20 kHz |
+| `pink_thick` | -14.5 | -13.7 § | 0.0 | Very deep, cozy and loud |
+| `brown_standard` † | ~-10.8 | -16 | 0.55 | Classic house curve |
+| `brown_abyss` † | ~-16.9 | -16 | 0.35 | Depths/deep-focus cluster |
+| `brown_healing` | -12.9 | -17.4 | 0.57 | 31-40 Hz peak, 2.5-8 kHz "air" shelf |
+| `brown_analog` | -11.4 | -21.7 § | 1.0 | Mono, textbook-clean power law |
+| `brown_layered` | -8.6 | -21.1 | 0.0 | Lightest brown; fully wide, flat 20-50 Hz plateau |
+| `brown_depths` | -14.4 | -18.5 | 0.87 | Sub-heavy, near-mono, 31.5 Hz peak |
+| `brown_lounge` | -10.7 | -18 ‡ | 1.0 | Mono clean power law, quiet lounge master |
+
+† the original seven, parametric `SpectrumSpec` entries. All others are
+band-curve presets: the source master's measured 1/3-octave bands rendered
+via `curve_from_bands` (same machinery as match mode), mined from the
+corpus by `mine_presets.py` (see `report/catalog_mining.md`).
+‡ LUFS clamped up from an abnormally quiet source master (-27 / -28 LUFS).
+§ Loudness set below the source's: the true-peak ceiling caps these
+high-crest spectra (pink_thick -13.0 → -13.7, brown_analog -20.0 → -21.7;
+brown_analog also carries `render_lufs_offset` +0.7 to compensate the
+analyzer-vs-engine meter bias on extreme sub-heavy content).
+
+Loudness policy for mined/custom presets: carry the source LUFS, except
+sources below -22 LUFS are clamped to -18 (mastering accidents), and nothing
+ships above -12.5 (`clamp_preset_lufs` in `presets.py`).
+
+### Custom presets
+
+`presets_custom.json` (loaded alongside `presets.py`) holds user-saved
+band-curve presets. Snapshot any match target into the catalog:
+
+```bash
+python app.py --match analysis.json --match-file "substring" --save-preset brown_myfind
+```
+
+Custom presets appear in `--list-presets` and the web dropdown like any
+other and verify with `verify.py --preset <id>`.
 
 ## Match mode
 

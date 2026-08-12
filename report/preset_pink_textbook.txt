@@ -35,4 +35,5 @@ broadband level offset (50Hz-8k median): -31.51 dB
 LUFS delta: -0.05 (OK)
 broadband correlation delta: +0.002 (OK)
 band correlations (measured/target): low +0.50/+0.50, mid +0.50/+0.50, high +0.50/+0.50
+slope delta: -0.03 dB/oct (OK)
 RESULT: PASS

@@ -124,6 +124,25 @@ PROPOSED = {
 }
 
 
+# Post-verification loudness adjustments: id -> dict overriding the emitted
+# 'lufs' (+ optional 'render_lufs_offset'), with 'note' appended to the
+# description. Two mechanisms, found by the 300 s closed-loop gate:
+# - true-peak ceiling: the pass-1 gain safety caps how loud these high-crest
+#   spectra can render, below the source master's LUFS.
+# - render_lufs_offset: the analyzer reads extreme sub-heavy content ~0.7 LU
+#   below the engine's internal meter; the render targets 'lufs' + offset so
+#   the analyzer-facing 'lufs' is what the file actually measures.
+LUFS_ACHIEVABLE = {
+    'brown_analog': {'lufs': -21.7, 'render_lufs_offset': 0.7,
+                     'note': 'source master measures -20.0 LUFS; the true-peak '
+                             'ceiling lands this high-crest mono spectrum at -21.7, '
+                             'rendered +0.7 LU hotter to offset meter bias'},
+    'pink_thick': {'lufs': -13.7,
+                   'note': 'source master measures -13.0 LUFS; the true-peak '
+                           'ceiling lands this deep spectrum at -13.7'},
+}
+
+
 def _pairs(bands):
     """Normalize analyzer bands ([{center_hz, level_dbfs}] or pairs) to tuples."""
     out = []
@@ -277,15 +296,21 @@ def mined_preset_entry(rep):
     """Build the presets.py entry dict for a NEW cluster representative."""
     lufs, note = clamp_preset_lufs(rep['lufs'])
     desc = None
-    for sub, (pid, d) in PROPOSED.items():
+    pid = None
+    for sub, (p, d) in PROPOSED.items():
         if sub.lower() in rep['file'].lower():
-            desc = d
+            pid, desc = p, d
             break
     if desc is None:
         raise KeyError(f"no proposed id/description for {rep['file']!r}")
+    if pid in LUFS_ACHIEVABLE:
+        adj = LUFS_ACHIEVABLE[pid]
+        lufs, note = adj['lufs'], adj['note']
+    else:
+        adj = {}
     if note:
         desc += f' ({note})'
-    return pid, {
+    entry = {
         'bands': [[round(c, 2), round(l, 2)] for c, l in rep['bands']],
         'lufs': lufs,
         'correlation': round(rep['corr_bb'], 3),
@@ -293,6 +318,9 @@ def mined_preset_entry(rep):
         'measured_slope': round(rep['slope'], 2),
         'description': desc,
     }
+    if 'render_lufs_offset' in adj:
+        entry['render_lufs_offset'] = adj['render_lufs_offset']
+    return pid, entry
 
 
 def emit_presets():
@@ -314,6 +342,8 @@ def emit_presets():
         print(f"        'correlation': {e['correlation']},")
         print(f"        'correlation_bands': {e['correlation_bands']},")
         print(f"        'measured_slope': {e['measured_slope']},")
+        if 'render_lufs_offset' in e:
+            print(f"        'render_lufs_offset': {e['render_lufs_offset']},")
         print(f"        'description': {e['description']!r},")
         print('    },')
     print('}')

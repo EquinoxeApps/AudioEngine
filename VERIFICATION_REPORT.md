@@ -62,6 +62,59 @@ each preset's own target curve, and white_dark measured -4.9 dB/oct vs its
 cluster's -8.0. Retuned with analyzer-in-loop grid search; slope is now an
 enforced acceptance criterion for presets via `measured_slope`.)
 
+## Catalog expansion (2026-08-12) — mined band-curve presets
+
+`mine_presets.py` clustered the 32 corpus analyses into distinct masters
+(full cluster report: `report/catalog_mining.md`): 17 new presets, each
+carrying its source master's measured 1/3-octave bands (band-curve format,
+rendered via `curve_from_bands`), source LUFS (with the catalog clamp
+policy), source per-band correlation, and fitted slope. Every entry below
+passed the closed loop at standard tolerances; "corr." counts stored
+correction passes. Per-band tables: `report/preset_<id>.txt`.
+
+| Preset | max band Δ 50 Hz–8k | edges | LUFS Δ | ρ Δ | slope Δ | corr. | result |
+|---|---|---|---|---|---|---|---|
+| white_airy | 0.29 | 0.80 | −0.07 | +0.001 | −0.01 | 1 | PASS |
+| white_balanced | 0.27 | 0.73 | −0.15 | +0.008 | +0.01 | 0 | PASS |
+| white_drift | 0.50 | 0.71 | +0.01 | +0.030 | −0.01 | 0 | PASS |
+| white_rumble | 1.31 | 1.95 | −0.21 | +0.012 | +0.10 | 0 | PASS |
+| white_soft | 1.06 | 0.96 | −0.05 | +0.001 | 0.00 | 0 | PASS |
+| white_star | 0.44 | 0.60 | −0.06 | −0.011 | +0.07 | 0 | PASS |
+| white_velvet ‡ | 0.36 | 0.75 | −0.23 | −0.001 | −0.07 | 0 | PASS |
+| pink_classic_deep | 0.03 | 0.26 | −0.06 | −0.004 | 0.00 | 1 | PASS |
+| pink_cradle | 0.36 | 0.26 | −0.17 | −0.005 | −0.07 | 1 | PASS |
+| pink_mono | 0.23 | 0.13 | −0.05 | 0.000 | +0.03 | 0 | PASS |
+| pink_static_bed | 0.53 | 0.10 | −0.02 | −0.001 | −0.01 | 1 | PASS |
+| pink_thick § | 0.66 | 0.07 | −0.03 | +0.005 | +0.08 | 1 | PASS |
+| brown_analog § | 0.16 | 0.27 | −0.01 | 0.000 | 0.00 | 0 | PASS |
+| brown_depths | 0.22 | 0.61 | −0.18 | −0.027 | −0.06 | 0 | PASS |
+| brown_healing | 0.19 | 0.15 | −0.02 | −0.002 | +0.11 | 1 | PASS |
+| brown_layered | 0.62 | 0.53 | −0.13 | +0.004 | 0.00 | 0 | PASS |
+| brown_lounge ‡ | 0.14 | 0.17 | −0.12 | 0.000 | 0.00 | 1 | PASS |
+
+‡ LUFS clamped up from an abnormally quiet source master (white_velvet
+−27.0 → −18, brown_lounge −28.0 → −18; catalog policy: sources below −22
+LUFS are mastering accidents).
+§ Loudness set to the achievable value: the pass-1 gain safety (true-peak
+ceiling) caps these high-crest spectra below the source loudness
+(pink_thick −13.0 → −13.7, brown_analog −20.0 → −21.7). brown_analog
+additionally carries `render_lufs_offset` +0.7: the analyzer reads this
+extreme sub-heavy mono spectrum ~0.7 LU below the engine's internal meter,
+so the render targets −21.0 to measure −21.7.
+
+The seven original spec-based presets were re-verified after the
+preset-format change — no regression:
+
+| Preset | max band Δ 50 Hz–8k | edges | LUFS Δ | ρ Δ | slope Δ | corr. | result |
+|---|---|---|---|---|---|---|---|
+| white_classic | 0.32 | 0.37 | −0.03 | +0.001 | −0.03 | 0 | PASS |
+| white_dark | 0.44 | 0.28 | +0.06 | −0.001 | −0.04 | 0 | PASS |
+| pink_textbook | 0.16 | 0.17 | −0.05 | +0.002 | −0.03 | 0 | PASS |
+| pink_deep | 0.61 | 0.19 | +0.16 | +0.004 | +0.03 | 0 | PASS |
+| pink_warm_432 | 0.38 | 0.33 | +0.01 | 0.000 | −0.01 | 0 | PASS |
+| brown_standard | 0.68 | 0.11 | +0.07 | 0.000 | +0.05 | 0 | PASS |
+| brown_abyss | 0.06 | 0.02 | +0.22 | +0.006 | −0.09 | 0 | PASS |
+
 ## Match mode — competitor reproductions
 
 One file per source JSON, `--match` with substring/index selection.
@@ -131,8 +184,8 @@ RESULT: PASS
 ## Reproducing this report
 
 ```bash
-.venv/Scripts/python.exe capture_baselines.py      # baseline renders + analyses
-.venv/Scripts/python.exe final_verification.py     # writes report/ and summary.json
+.venv/Scripts/python.exe final_verification.py     # preset + match closed loops, writes report/
+.venv/Scripts/python.exe mine_presets.py           # corpus clustering -> report/catalog_mining.md
 .venv/Scripts/python.exe tune_presets.py           # preset measured-slope check vs clusters
 .venv/Scripts/python.exe -m unittest test_engine   # unit tests
 ```

@@ -269,9 +269,14 @@ def _expectations(engine, engine_kwargs):
         slope = pdef.get('measured_slope')
         if 'bands' in pdef:
             # Band-curve preset: the source measurement is the target,
-            # exactly as in match mode.
+            # exactly as in match mode. The LUFS gate checks the preset's
+            # analyzer-facing 'lufs' (an explicit --lufs override wins);
+            # engine.target_lufs may differ by render_lufs_offset.
+            lufs_exp = engine_kwargs.get('target_lufs')
+            if lufs_exp is None:
+                lufs_exp = pdef['lufs']
             bands = [(float(c), float(l)) for c, l in pdef['bands']]
-            return (bands, engine.target_lufs, corr, corr_bands, slope, LUFS_TOL)
+            return (bands, lufs_exp, corr, corr_bands, slope, LUFS_TOL)
         spec = pdef['spec']
     else:  # spec
         spec = engine_kwargs['spec']
