@@ -20,11 +20,18 @@ import json
 import os
 from datetime import datetime
 
-from spectrum import (SpectrumSpec, SpectralProcessor, curve_from_bands,
-                      curve_fingerprint, load_corrections, apply_stored_correction)
-from legacy_curves import LEGACY_CURVES
+from spectrum import (SpectrumSpec, SpectralProcessor,
+                      load_corrections, apply_stored_correction)
 
 CORRECTIONS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'corrections.json')
+
+# Bare noise families are aliases for the preset that matches what successful
+# content of that family actually measures.
+NOISE_PRESET_ALIASES = {
+    'white': 'white_dark',
+    'pink': 'pink_textbook',
+    'brown': 'brown_standard',
+}
 
 
 def stable_seed(s: str) -> int:
@@ -221,25 +228,15 @@ class LookaheadLimiter:
         return self.config.lookahead_samples
 
 
-# Map legacy (noise_type, audience, profile, brown_variant) configs onto the
-# measured pre-refactor curves in legacy_curves.py
-def _legacy_curve_key(noise_type, audience, profile, brown_variant):
-    if noise_type == 'white':
-        return f'white_{audience}_{profile}'
-    if noise_type == 'pink':
-        return f'pink_{audience}'
-    return f'brown_{brown_variant}_{audience}'
-
-
 class BabyNoiseEngineOptimized:
-    """Audio engine for generating parametric / matched / legacy noise.
+    """Audio engine for generating parametric / preset / matched noise.
 
     Modes (first match wins):
       match_target: reproduce a measured analyzer result (see match.py)
       preset:       named preset from presets.py (SpectrumSpec + LUFS + corr)
       spec:         explicit SpectrumSpec (parametric mode)
-      legacy:       noise_type/audience/profile/brown_variant mapped onto the
-                    measured pre-refactor curves (default behavior)
+      (fallback):   bare noise_type is an alias for its preset
+                    (see NOISE_PRESET_ALIASES), so it renders as 'preset'
     """
 
     # Class constants
@@ -254,7 +251,6 @@ class BabyNoiseEngineOptimized:
 
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
                  peak_limit_dbfs=-1.0, target_lufs=None, stereo_width=None, seed=None,
-                 brown_variant='classic', audience='baby', texture=None, profile='standard',
                  spec=None, preset=None, match_target=None, correlation=None,
                  correlation_bands=None):
         if sample_rate not in self.SUPPORTED_SAMPLE_RATES:
@@ -262,29 +258,25 @@ class BabyNoiseEngineOptimized:
         if bit_depth not in self.SUPPORTED_BIT_DEPTHS:
             raise ValueError(f"Unsupported bit depth: {bit_depth}")
 
-        if audience not in ('baby', 'adult'):
-            raise ValueError(f"Unsupported audience: {audience}. Must be 'baby' or 'adult'")
-        self.audience = audience
-
-        if profile not in ('standard', 'classic', 'tinnitus'):
-            raise ValueError(f"Unsupported profile: {profile}. Must be 'standard', 'classic' or 'tinnitus'")
-        self.profile = profile if noise_type.lower() == 'white' else 'standard'
-
         self.noise_type = noise_type.lower()
         self.duration_seconds = self._parse_duration(duration_str)
         self.sample_rate = sample_rate
         self.bit_depth = bit_depth
         self.channels = 2  # Stereo
         self.peak_limit_dbfs = peak_limit_dbfs
-        self.brown_variant = brown_variant if noise_type.lower() == 'brown' else None
 
         # --- Resolve the spectral target and stereo correlation ------------
         # correlation: target interchannel rho in [-1, 1]. The legacy
         # stereo_width scalar maps linearly: width 0 -> rho 1, width 1 -> rho 0.
-        self.mode = 'legacy'
         lufs_default = -14.0
         corr = correlation
         corr_bands = correlation_bands
+
+        if match_target is None and preset is None and spec is None:
+            # Bare noise family: alias to its preset and render in preset mode
+            if self.noise_type not in self.SUPPORTED_NOISE_TYPES:
+                raise ValueError(f"Unsupported noise type: {noise_type}")
+            preset = NOISE_PRESET_ALIASES[self.noise_type]
 
         if match_target is not None:
             self.mode = 'match'
@@ -295,7 +287,6 @@ class BabyNoiseEngineOptimized:
             if corr_bands is None:
                 corr_bands = match_target.correlation_bands
             self.match_name = match_target.name
-            texture = texture if texture is not None else 'raw'
         elif preset is not None:
             from presets import PRESETS
             if preset not in PRESETS:
@@ -304,33 +295,19 @@ class BabyNoiseEngineOptimized:
             self.mode = 'preset'
             p = PRESETS[preset]
             self.preset_id = preset
+            # The noise family follows the preset (metadata, filenames)
+            self.noise_type = preset.split('_')[0]
             gain_fn = p['spec'].gain_db
             lufs_default = p['lufs']
             if corr is None:
                 corr = p.get('correlation', 0.0)
             if corr_bands is None:
                 corr_bands = p.get('correlation_bands')
-            texture = texture if texture is not None else p.get('texture', 'raw')
-        elif spec is not None:
+        else:  # spec
             self.mode = 'spec'
             gain_fn = spec.gain_db
             if corr is None:
                 corr = 0.0
-            texture = texture if texture is not None else 'raw'
-        else:
-            # Legacy mode: reproduce the pre-refactor engine's measured curves
-            if self.noise_type not in self.SUPPORTED_NOISE_TYPES:
-                raise ValueError(f"Unsupported noise type: {noise_type}")
-            key = _legacy_curve_key(self.noise_type, self.audience, self.profile,
-                                    self.brown_variant or 'classic')
-            entry = LEGACY_CURVES[key]
-            self.legacy_key = key
-            gain_fn = curve_from_bands(entry['bands'])
-            if corr is None and corr_bands is None and stereo_width is None:
-                # No explicit stereo control: use the measured legacy correlation
-                _, lo, mid, hi = entry['correlation']
-                corr_bands = (lo, mid, hi)
-            texture = texture if texture is not None else 'smooth'
 
         # Explicit legacy stereo_width overrides everything (warn-but-work)
         if stereo_width is not None:
@@ -342,10 +319,6 @@ class BabyNoiseEngineOptimized:
         self.stereo_width = stereo_width  # kept for metadata/compat
         self.correlation = corr if corr is not None else 0.0
         self.correlation_bands = corr_bands
-
-        if texture not in ('raw', 'smooth'):
-            raise ValueError(f"Unsupported texture: {texture}. Must be 'raw' or 'smooth'")
-        self.texture = texture
 
         self.target_lufs = target_lufs if target_lufs is not None else lufs_default
 
@@ -359,8 +332,7 @@ class BabyNoiseEngineOptimized:
         self.total_samples = int(self.duration_seconds * self.sample_rate)
         self.chunk_samples = int(self.CHUNK_DURATION * self.sample_rate)
 
-        # Filter state dict for the remaining IIR stages (LUFS K-weighting,
-        # organic spectral drift)
+        # Filter state dict for the remaining IIR stages (LUFS K-weighting)
         self.filter_states = {}
 
         # K-weighting filters for LUFS
@@ -398,7 +370,7 @@ class BabyNoiseEngineOptimized:
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
         print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (true-peak, 4x oversampled)")
-        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS, texture: {self.texture}")
+        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS")
         if self.correlation_bands is not None:
             lo, mid, hi = self.correlation_bands
             print(f"Correlation targets: low={lo:.2f} mid={mid:.2f} high={hi:.2f}")
@@ -428,30 +400,6 @@ class BabyNoiseEngineOptimized:
                 raise ValueError(f"Invalid duration format: {duration_str}")
         except (IndexError, ValueError) as e:
             raise ValueError(f"Invalid duration format: {duration_str}. {str(e)}")
-
-    def _design_peaking_filter(self, freq, gain_db, Q=0.7):
-        """
-        Peaking EQ filter (RBJ Audio EQ Cookbook). Used by organic dynamics.
-        freq: normalized to Nyquist (0..1)
-        gain_db: boost/cut in dB
-        Q: bandwidth (higher = narrower)
-        """
-        A = 10 ** (gain_db / 40.0)
-        w0 = np.pi * freq
-        cosw0 = np.cos(w0)
-        sinw0 = np.sin(w0)
-        alpha = sinw0 / (2 * Q)
-
-        b0 = 1 + alpha * A
-        b1 = -2 * cosw0
-        b2 = 1 - alpha * A
-        a0 = 1 + alpha / A
-        a1 = -2 * cosw0
-        a2 = 1 - alpha / A
-
-        b = np.array([b0/a0, b1/a0, b2/a0], dtype=np.float64)
-        a = np.array([1.0, a1/a0, a2/a0], dtype=np.float64)
-        return signal.tf2sos(b, a)
 
     def _init_lufs_state(self):
         """Initialize or reset LUFS measurement state"""
@@ -497,127 +445,15 @@ class BabyNoiseEngineOptimized:
         seed = (self.base_seed + pass_num * 1_000_000) & 0x7FFFFFFF
         self.rng = np.random.default_rng(seed)
 
-        # Reset spectral drift state for texture dynamics
-        if hasattr(self, '_spectral_drift_state'):
-            self._spectral_drift_state = {}
-        if hasattr(self, '_drift_sos_cache'):
-            del self._drift_sos_cache
-        if hasattr(self, '_last_drift_freq'):
-            del self._last_drift_freq
-
         # Reset lookahead limiter
         self.lookahead_limiter.reset()
 
     def apply_processing_chain_chunk(self, audio_chunk, chunk_idx=0):
         """Apply all post-shaping processing to a single chunk"""
-        # Organic dynamics (amplitude breathing, spectral drift, stereo wander)
-        audio_chunk = self.apply_organic_dynamics(audio_chunk, chunk_idx)
-
         # Update LUFS measurement state
         self.update_lufs_measurement(audio_chunk)
 
         return audio_chunk
-
-    def apply_organic_dynamics(self, audio_chunk, chunk_idx):
-        """Apply organic dynamics: slow amplitude breathing, spectral drift, and stereo wander.
-
-        Uses deterministic LFOs seeded from base_seed so dynamics are reproducible
-        and consistent across the two-pass processing.
-
-        Amplitude breathing (Layer 1) is adult-only: the infant line is a
-        sleep-maintenance loop and must stay steady, since level modulation
-        risks micro-arousals. Spectral drift and stereo wander stay at their
-        gentle depths for both audiences.
-        """
-        if self.texture != 'smooth':
-            return audio_chunk
-
-        chunk_size = len(audio_chunk)
-        # Global sample position for continuous LFO phase
-        sample_offset = chunk_idx * self.chunk_samples
-        t = (np.arange(chunk_size) + sample_offset) / self.sample_rate  # time in seconds
-
-        output = audio_chunk.copy()
-
-        # ── Layer 1: Amplitude Breathing (adult line only) ──
-        # Slow random-ish volume swell, 2-3 dB peak-to-peak
-        # Use sum of 3 sine waves at incommensurate frequencies for organic feel
-        if self.audience != 'baby':
-            breath = (
-                0.4 * np.sin(2 * np.pi * t / 8.3)   +  # ~8s period
-                0.35 * np.sin(2 * np.pi * t / 12.7)  +  # ~13s period
-                0.25 * np.sin(2 * np.pi * t / 21.1)     # ~21s period
-            )
-            # Scale to ±1.5 dB (total swing ~3 dB)
-            breath_db = breath * 1.5
-            breath_gain = 10 ** (breath_db / 20.0)
-            output = output * breath_gain[:, np.newaxis]
-
-        # ── Layer 2: Spectral Drift ──
-        # Slowly modulate a very wide bandpass filter center frequency
-        if not hasattr(self, '_spectral_drift_state'):
-            self._spectral_drift_state = {}
-
-        drift = (
-            0.5 * np.sin(2 * np.pi * t / 15.9) +
-            0.3 * np.sin(2 * np.pi * t / 23.3) +
-            0.2 * np.sin(2 * np.pi * t / 37.7)
-        )
-
-        # Noise-family-specific center frequency and modulation range
-        drift_family = self.noise_type if self.noise_type in ('white', 'pink', 'brown') else 'white'
-        if drift_family == 'white':
-            center_freq = 4000.0
-            mod_range = 1500.0
-            gain_db = 1.5
-        elif drift_family == 'pink':
-            center_freq = 1500.0
-            mod_range = 500.0
-            gain_db = 1.0
-        else:  # brown
-            center_freq = 300.0
-            mod_range = 100.0
-            gain_db = 0.8
-
-        # Apply drift as a slow-varying gentle peaking filter
-        # One filter per 1s chunk is perceptually smooth given the slow drift periods
-        avg_drift = float(np.mean(drift))
-        mod_freq = center_freq + avg_drift * mod_range
-        mod_freq = max(50.0, min(mod_freq, self.sample_rate / 2 - 1000))
-        nyquist = self.sample_rate / 2
-
-        # Only redesign filter when frequency has moved enough to matter
-        if not hasattr(self, '_drift_sos_cache') or not hasattr(self, '_last_drift_freq') or abs(mod_freq - self._last_drift_freq) > 5.0:
-            self._drift_sos_cache = self._design_peaking_filter(mod_freq / nyquist, gain_db=gain_db, Q=0.3)
-            self._last_drift_freq = mod_freq
-            # New coefficients invalidate the old filter state - reset to avoid a discontinuity
-            self.filter_states.pop('spectral_drift', None)
-        drift_sos = self._drift_sos_cache
-
-        if 'spectral_drift' not in self.filter_states:
-            self.filter_states['spectral_drift'] = {}
-            for ch in range(self.channels):
-                self.filter_states['spectral_drift'][ch] = signal.sosfilt_zi(drift_sos) * 0.0
-
-        for ch in range(self.channels):
-            output[:, ch], self.filter_states['spectral_drift'][ch] = \
-                signal.sosfilt(drift_sos, output[:, ch], zi=self.filter_states['spectral_drift'][ch])
-
-        # ── Layer 3: Stereo Wander ──
-        # Slowly drift the L/R balance for spatial movement
-        wander = (
-            0.5 * np.sin(2 * np.pi * t / 19.1) +
-            0.3 * np.sin(2 * np.pi * t / 31.3) +
-            0.2 * np.sin(2 * np.pi * t / 11.7)
-        )
-        # Scale to ±0.8 dB of L/R imbalance (very subtle)
-        pan_db = wander * 0.8
-        left_gain = 10 ** (pan_db / 20.0)
-        right_gain = 10 ** (-pan_db / 20.0)
-        output[:, 0] *= left_gain
-        output[:, 1] *= right_gain
-
-        return output
 
     def _finalize_chunk(self, chunk_cpu: np.ndarray, chunk_idx: int) -> np.ndarray:
         """Final stage: true-peak limiting, optional 16-bit dither, clamp."""
@@ -874,20 +710,22 @@ class BabyNoiseEngineOptimized:
             from mutagen.flac import FLAC
             audio_file = FLAC(output_path)
             audio_file.clear()
-            if self.audience == 'baby':
-                audio_file['TITLE'] = f'{self.noise_type.capitalize()} Noise for Babies'
-                audio_file['ALBUM'] = 'Sleep Sounds for Infants'
-            else:
-                audio_file['TITLE'] = f'{self.noise_type.capitalize()} Noise'
-                audio_file['ALBUM'] = 'Focus & Sleep Sounds'
+            title = (self.preset_id if self.mode == 'preset'
+                     else self.match_name if self.mode == 'match'
+                     else f'{self.noise_type.capitalize()} Noise')
+            audio_file['TITLE'] = title
+            audio_file['ALBUM'] = 'Focus & Sleep Sounds'
             audio_file['ARTIST'] = 'Baby Noise Engine (Optimized)'
             audio_file['DATE'] = str(datetime.now().year)
             audio_file['GENRE'] = 'Ambient'
-            audio_file['COMMENT'] = (f'Duration: {self.duration_seconds/60:.1f} min, '
-                                     f'LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBTP, '
-                                     f'Type: {self.noise_type}, Audience: {self.audience}, '
-                                     f'Texture: {self.texture}, Profile: {self.profile}, '
-                                     f'Mode: {self.mode}')
+            comment = (f'Duration: {self.duration_seconds/60:.1f} min, '
+                       f'LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBTP, '
+                       f'Type: {self.noise_type}, Mode: {self.mode}')
+            if self.mode == 'preset':
+                comment += f', Preset: {self.preset_id}'
+            elif self.mode == 'match':
+                comment += f', Match: {self.match_name}'
+            audio_file['COMMENT'] = comment
             audio_file['ENCODER'] = 'Baby Noise Engine Optimized v3.0'
             audio_file.save()
             print("Metadata embedded successfully!")
@@ -902,8 +740,7 @@ class BabyNoiseEngineOptimized:
 
 
 def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
-                   stereo_width=None, brown_variant='classic', audience='baby', texture=None,
-                   profile='standard', seed=None, output=None, **engine_kwargs):
+                   stereo_width=None, seed=None, output=None, **engine_kwargs):
     """Main function to generate noise using optimized engine"""
 
     def progress_callback(stage, percent):
@@ -915,16 +752,12 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
             noise_type=noise_type,
             duration_str=duration,
             stereo_width=stereo_width,
-            brown_variant=brown_variant,
-            audience=audience,
-            texture=texture,
-            profile=profile,
             seed=seed,
             **engine_kwargs,
         )
 
-        prefix = 'baby' if audience == 'baby' else 'adult'
-        filename = output or f"{prefix}_{noise_type}_noise_{duration.replace(' ', '_')}_optimized.flac"
+        name = engine.preset_id if engine.mode == 'preset' else engine.noise_type
+        filename = output or f"{name}_noise_{duration.replace(' ', '_')}_optimized.flac"
         engine.generate_and_save_optimized(filename, progress_callback if show_progress else None)
 
         return filename
@@ -944,15 +777,9 @@ def _build_arg_parser():
     import argparse
     p = argparse.ArgumentParser(
         description='AudioEngine - parametric, analysis-driven noise synthesis')
-    # Legacy options (unchanged behavior)
+    # Noise family (aliased to its preset)
     p.add_argument('--noise', choices=['white', 'pink', 'brown'], default=None,
-                   help='legacy noise type (default: pink)')
-    p.add_argument('--brown-deep', action='store_true',
-                   help='use the deep brown variant (headphones recommended)')
-    p.add_argument('--adult', action='store_true', help='adult audience (default: baby)')
-    p.add_argument('--raw', action='store_true', help='raw texture (no organic dynamics)')
-    p.add_argument('--profile', choices=['standard', 'classic', 'tinnitus'], default='standard',
-                   help='sound profile (white noise only)')
+                   help='noise family (alias for its preset; see --list-presets)')
     # Generic options
     p.add_argument('--duration', default='30 mins', help="e.g. '30 mins', '2 hours'")
     p.add_argument('--seed', type=int, default=None, help='PRNG seed for reproducibility')
@@ -1011,10 +838,6 @@ if __name__ == "__main__":
             print(f"{pid:16s} {p['description']}")
         raise SystemExit(0)
 
-    audience = 'adult' if args.adult else 'baby'
-    texture = 'raw' if args.raw else None  # None = mode default
-    brown_variant = 'deep' if args.brown_deep else 'classic'
-
     engine_kwargs = {}
 
     if args.match:
@@ -1026,7 +849,7 @@ if __name__ == "__main__":
         noise_type = args.noise or 'white'
     elif args.preset:
         engine_kwargs['preset'] = args.preset
-        # Keep the noise family consistent with the preset for metadata/drift
+        # Keep the noise family consistent with the preset for metadata
         noise_type = args.noise or args.preset.split('_')[0]
     elif args.slope is not None:
         engine_kwargs['spec'] = SpectrumSpec(
@@ -1043,8 +866,7 @@ if __name__ == "__main__":
 
     if args.verify:
         from match import verify_engine_kwargs
-        verify_engine_kwargs(noise_type=noise_type, brown_variant=brown_variant,
-                             audience=audience, texture=texture, profile=args.profile,
+        verify_engine_kwargs(noise_type=noise_type,
                              stereo_width=args.stereo_width, correlation=args.correlation,
                              target_lufs=args.lufs, **engine_kwargs)
         raise SystemExit(0)
@@ -1054,10 +876,6 @@ if __name__ == "__main__":
         duration=args.duration,
         show_progress=True,
         stereo_width=args.stereo_width,
-        brown_variant=brown_variant,
-        audience=audience,
-        texture=texture,
-        profile=args.profile,
         seed=args.seed,
         target_lufs=args.lufs,
         correlation=args.correlation,

@@ -167,7 +167,7 @@ class TestDeterminism(unittest.TestCase):
             paths = []
             for i in range(2):
                 e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='8 sec',
-                                             audience='baby', seed=555)
+                                             seed=555)
                 p = os.path.join(td, f'det{i}.flac')
                 e.generate_and_save_optimized(p)
                 paths.append(p)
@@ -181,7 +181,7 @@ class TestDeterminism(unittest.TestCase):
             paths = []
             for s in (1, 2):
                 e = BabyNoiseEngineOptimized(noise_type='white', duration_str='5 sec',
-                                             audience='adult', seed=s)
+                                             seed=s)
                 p = os.path.join(td, f'det{s}.flac')
                 e.generate_and_save_optimized(p)
                 paths.append(p)
@@ -197,7 +197,6 @@ class TestCorrelationTargeting(unittest.TestCase):
         spec = SpectrumSpec(slope_db_per_octave=0.0)
         with tempfile.TemporaryDirectory() as td:
             e = BabyNoiseEngineOptimized(spec=spec, duration_str='20 sec',
-                                         audience='adult', texture='raw',
                                          target_lufs=-20.0, seed=11, **kw)
             p = os.path.join(td, 'c.flac')
             e.generate_and_save_optimized(p)
@@ -237,6 +236,27 @@ class TestCorrelationTargeting(unittest.TestCase):
         e = BabyNoiseEngineOptimized(noise_type='white', duration_str='2 sec',
                                      stereo_width=0.0)
         self.assertAlmostEqual(e.correlation, 1.0)
+
+
+class TestNoiseTypeAliases(unittest.TestCase):
+    def test_noise_type_resolves_to_preset(self):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='2 sec')
+        self.assertEqual(e.mode, 'preset')
+        self.assertEqual(e.preset_id, 'pink_textbook')
+        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='2 sec')
+        self.assertEqual(e.mode, 'preset')
+        self.assertEqual(e.preset_id, 'white_dark')
+        e = BabyNoiseEngineOptimized(noise_type='brown', duration_str='2 sec')
+        self.assertEqual(e.mode, 'preset')
+        self.assertEqual(e.preset_id, 'brown_standard')
+
+    def test_removed_kwargs_raise_typeerror(self):
+        from app import BabyNoiseEngineOptimized
+        for kw in ({'audience': 'baby'}, {'texture': 'raw'},
+                   {'profile': 'standard'}, {'brown_variant': 'deep'}):
+            with self.assertRaises(TypeError, msg=f"kwarg {kw} should be rejected"):
+                BabyNoiseEngineOptimized(noise_type='pink', duration_str='2 sec', **kw)
 
 
 class TestMatchParsing(unittest.TestCase):

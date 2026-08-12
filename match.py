@@ -38,7 +38,6 @@ BAND_TOL_EDGES_DB = 3.0  # 20-40 Hz and 10-20 kHz
 LUFS_TOL = 0.5
 CORR_TOL = 0.1
 SLOPE_TOL = 0.5
-LEGACY_LUFS_TOL = 1.0    # crest-factor differences may shift legacy brown slightly
 
 MAX_CORRECTION_PASSES = 2
 
@@ -252,8 +251,6 @@ def format_report(title, report, corr_bands_target=None, corr_bands_measured=Non
 
 def _expectations(engine, engine_kwargs):
     """Build (expected_bands, lufs, corr, corr_bands, slope, lufs_tol) for an engine."""
-    from app import LEGACY_CURVES
-
     corr = engine.correlation
     corr_bands = engine.correlation_bands
     if corr_bands is None:
@@ -263,11 +260,6 @@ def _expectations(engine, engine_kwargs):
         target = engine_kwargs['match_target']
         return (target.source_bands, engine.target_lufs, target.correlation,
                 target.correlation_bands, target.slope, LUFS_TOL)
-    if engine.mode == 'legacy':
-        entry = LEGACY_CURVES[engine.legacy_key]
-        bb, lo, mid, hi = entry['correlation']
-        return (entry['bands'], entry['lufs'], bb, (lo, mid, hi),
-                entry['slope'], LEGACY_LUFS_TOL)
     if engine.mode == 'preset':
         from presets import PRESETS
         pdef = PRESETS[engine.preset_id]
@@ -315,8 +307,7 @@ def verify_engine_kwargs(out_dir='outputs', **engine_kwargs):
     fp = engine.curve_fingerprint
     title = f"verify {engine.mode}" + \
         (f" {engine.match_name}" if engine.mode == 'match' else
-         f" {engine.preset_id}" if engine.mode == 'preset' else
-         f" {engine.legacy_key}" if engine.mode == 'legacy' else ' spec')
+         f" {engine.preset_id}" if engine.mode == 'preset' else ' spec')
 
     flac_path = os.path.join(out_dir, f'verify_{fp}.flac')
     report = None
