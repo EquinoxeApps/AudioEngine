@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Baby Noise Generator - Flask Web Application
-A web interface for generating high-quality baby sleep noise
+AudioEngine - Flask Web Application
+A web interface for generating high-quality noise for sleep and focus
 """
 
 import os
@@ -38,15 +38,11 @@ ADMIN_TOKEN = os.environ.get('CLEANUP_TOKEN')
 
 class GenerationTask:
     """Represents a noise generation task"""
-    def __init__(self, task_id, noise_type, duration_minutes, seed, brown_variant='classic', audience='baby', texture='smooth', profile='standard', preset=None, correlation=None):
+    def __init__(self, task_id, noise_type, duration_minutes, seed, preset=None, correlation=None):
         self.task_id = task_id
         self.noise_type = noise_type
         self.duration_minutes = duration_minutes
         self.seed = seed
-        self.brown_variant = brown_variant
-        self.audience = audience
-        self.texture = texture
-        self.profile = profile
         self.preset = preset
         self.correlation = correlation
         self.progress = 0
@@ -61,10 +57,6 @@ class GenerationTask:
             'noise_type': self.noise_type,
             'duration_minutes': self.duration_minutes,
             'seed': self.seed,
-            'brown_variant': self.brown_variant,
-            'audience': self.audience,
-            'texture': self.texture,
-            'profile': self.profile,
             'preset': self.preset,
             'correlation': self.correlation,
             'progress': self.progress,
@@ -91,10 +83,8 @@ def generate_noise_worker(task_id):
 
         # Generate unique filename
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        prefix = 'baby' if task.audience == 'baby' else 'adult'
-        profile_tag = f'_{task.profile}' if task.profile != 'standard' else ''
-        preset_tag = f'_{task.preset}' if task.preset else ''
-        filename = f"{prefix}_{task.noise_type}{preset_tag}{profile_tag}_noise_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
+        base = task.preset or task.noise_type
+        filename = f"{base}_{task.duration_minutes}min_seed{task.seed}_{timestamp}.flac"
         filepath = os.path.join(OUTPUTS_DIR, filename)
 
         # Create engine and generate
@@ -105,10 +95,6 @@ def generate_noise_worker(task_id):
             sample_rate=48000,
             bit_depth=24,
             seed=task.seed,
-            brown_variant=task.brown_variant,
-            audience=task.audience,
-            texture=task.texture,
-            profile=task.profile,
             preset=task.preset,
             correlation=task.correlation
         )
@@ -150,10 +136,19 @@ def start_generation():
     """Start a new noise generation task"""
     data = request.get_json()
 
-    # Validate input
-    noise_type = data.get('noise_type', 'white').lower()
-    if noise_type not in ['white', 'pink', 'brown']:
-        return jsonify({'error': 'Invalid noise type'}), 400
+    # Validate input: either a preset or a noise family (aliased to a preset
+    # by the engine). Unknown extra JSON fields are ignored.
+    preset = data.get('preset') or None
+    if preset is not None:
+        from presets import PRESETS
+        if preset not in PRESETS:
+            return jsonify({'error': f"Invalid preset. See /presets"}), 400
+        # Keep the noise family consistent with the preset for metadata
+        noise_type = preset.split('_')[0]
+    else:
+        noise_type = (data.get('noise_type') or 'white').lower()
+        if noise_type not in ['white', 'pink', 'brown']:
+            return jsonify({'error': 'Invalid noise type'}), 400
 
     try:
         duration_minutes = int(data.get('duration', 60))
@@ -172,41 +167,7 @@ def start_generation():
         except (ValueError, TypeError):
             return jsonify({'error': 'Invalid seed value'}), 400
 
-    # Handle brown variant ('classic' default: audible on phone speakers;
-    # 'deep' is headphones-oriented)
-    brown_variant = data.get('brown_variant', 'classic')
-    if brown_variant not in ['deep', 'classic']:
-        brown_variant = 'classic'
-
-    # Handle audience mode
-    audience = data.get('audience', 'baby')
-    if audience not in ['baby', 'adult']:
-        return jsonify({'error': "Invalid audience. Must be 'baby' or 'adult'"}), 400
-
-    # Handle texture mode
-    texture = data.get('texture', 'smooth')
-    if texture not in ['raw', 'smooth']:
-        texture = 'smooth'
-
-    # Handle sound profile (white noise only)
-    profile = data.get('profile', 'standard')
-    if profile not in ['standard', 'classic', 'tinnitus']:
-        return jsonify({'error': "Invalid profile. Must be 'standard', 'classic' or 'tinnitus'"}), 400
-    if noise_type != 'white':
-        profile = 'standard'
-
-    # Handle preset (optional; overrides the legacy noise-type shaping)
-    preset = data.get('preset') or None
-    if preset is not None:
-        from presets import PRESETS
-        if preset not in PRESETS:
-            return jsonify({'error': f"Invalid preset. See /presets"}), 400
-        # Keep the noise family for metadata/drift; the preset drives shaping
-        noise_type = preset.split('_')[0]
-        if noise_type not in ['white', 'pink', 'brown']:
-            noise_type = 'white'
-
-    # Handle stereo correlation (optional; None = legacy/preset default)
+    # Handle stereo correlation (optional; None = preset default)
     correlation = data.get('correlation')
     if correlation is not None and correlation != '':
         try:
@@ -236,7 +197,7 @@ def start_generation():
 
         # Create task
         task_id = str(uuid.uuid4())
-        task = GenerationTask(task_id, noise_type, duration_minutes, seed, brown_variant, audience, texture, profile, preset, correlation)
+        task = GenerationTask(task_id, noise_type, duration_minutes, seed, preset, correlation)
         tasks[task_id] = task
 
     # Start background thread
@@ -345,7 +306,7 @@ def cleanup_old_files():
 
 if __name__ == '__main__':
     print("=" * 60)
-    print("Baby Noise Generator - Web Interface")
+    print("AudioEngine - Web Interface")
     print("=" * 60)
     print(f"Output directory: {OUTPUTS_DIR}")
     print(f"Cleanup endpoint: {'enabled (token required)' if ADMIN_TOKEN else 'disabled (set CLEANUP_TOKEN to enable)'}")

@@ -169,40 +169,6 @@
             <!-- Generator Card -->
             <div class="glass-card rounded-3xl p-6 md:p-10 shadow-2xl">
 
-                <!-- Audience Mode Selection -->
-                <div class="mb-8">
-                    <label class="block text-sleep-200 text-sm font-medium mb-4">Content Mode</label>
-                    <div class="grid grid-cols-2 gap-4">
-                        <button type="button" onclick="selectAudience('baby')" id="audience-baby"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">👶 Baby</span>
-                            <p class="text-sleep-300 text-sm mt-2">Infant-safe EQ with extra warmth shaping</p>
-                        </button>
-                        <button type="button" onclick="selectAudience('adult')" id="audience-adult"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🎧 Adult</span>
-                            <p class="text-sleep-300 text-sm mt-2">Spectrally accurate for focus, study & sleep</p>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Texture Mode Selection -->
-                <div class="mb-8">
-                    <label class="block text-sleep-200 text-sm font-medium mb-4">Sound Texture</label>
-                    <div class="grid grid-cols-2 gap-4">
-                        <button type="button" onclick="selectTexture('smooth')" id="texture-smooth"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🌊 Smooth</span>
-                            <p class="text-sleep-300 text-sm mt-2">Natural, organic sound with gentle dynamics</p>
-                        </button>
-                        <button type="button" onclick="selectTexture('raw')" id="texture-raw"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">📐 Raw</span>
-                            <p class="text-sleep-300 text-sm mt-2">Pure, unprocessed reference noise</p>
-                        </button>
-                    </div>
-                </div>
-
                 <!-- Noise Type Selection -->
                 <div class="mb-8">
                     <label class="block text-sleep-200 text-sm font-medium mb-4">Select Noise Type</label>
@@ -219,7 +185,7 @@
                                 </div>
                                 <span class="font-semibold text-lg">White Noise</span>
                             </div>
-                            <p class="text-sleep-200 text-sm">Equal intensity across all frequencies. Classic soothing sound.</p>
+                            <p class="text-sleep-200 text-sm">Dark, warm, soft top. Maps to the <span class="font-mono">white_dark</span> preset.</p>
                         </button>
 
                         <!-- Pink Noise -->
@@ -234,7 +200,7 @@
                                 </div>
                                 <span class="font-semibold text-lg">Pink Noise</span>
                             </div>
-                            <p class="text-sleep-200 text-sm">Deeper, balanced sound. Great for deeper sleep.</p>
+                            <p class="text-sleep-200 text-sm">Balanced pink with gentle HF taper. Maps to the <span class="font-mono">pink_textbook</span> preset.</p>
                         </button>
 
                         <!-- Brown Noise -->
@@ -249,53 +215,14 @@
                                 </div>
                                 <span class="font-semibold text-lg">Brown Noise</span>
                             </div>
-                            <p class="text-sleep-200 text-sm">Deep, rumbling bass. Like gentle thunder or ocean waves.</p>
+                            <p class="text-sleep-200 text-sm">Deep, rumbling bass. Maps to the <span class="font-mono">brown_standard</span> preset.</p>
                         </button>
                     </div>
                 </div>
 
-                <!-- Brown Noise Variant (shown only when brown selected) -->
-                <div id="brown-variant-section" class="mb-8 hidden">
-                    <label class="block text-sleep-200 text-sm font-medium mb-3">Brown Noise Style</label>
-                    <div class="grid grid-cols-2 gap-4">
-                        <button type="button" onclick="selectBrownVariant('classic')" id="brown-classic"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🌬️ Classic</span>
-                            <p class="text-sleep-300 text-sm mt-2">Balanced warmth, like ocean waves — works on phone speakers</p>
-                        </button>
-                        <button type="button" onclick="selectBrownVariant('deep')" id="brown-deep"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🌊 Deep</span>
-                            <p class="text-sleep-300 text-sm mt-2">Heavy bass rumble, like distant thunder — headphones recommended</p>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Sound Profile (shown only when white noise selected) -->
-                <div id="profile-section" class="mb-8 hidden">
-                    <label class="block text-sleep-200 text-sm font-medium mb-3">Sound Profile</label>
-                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <button type="button" onclick="selectProfile('standard')" id="profile-standard"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-sleep-400 text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🏠 Standard</span>
-                            <p class="text-sleep-300 text-sm mt-2">Deep, warm house sound — tamed highs, no harsh hiss</p>
-                        </button>
-                        <button type="button" onclick="selectProfile('classic')" id="profile-classic"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">📺 Classic</span>
-                            <p class="text-sleep-300 text-sm mt-2">Bright, full-spectrum static</p>
-                        </button>
-                        <button type="button" onclick="selectProfile('tinnitus')" id="profile-tinnitus"
-                                class="py-4 px-4 rounded-xl bg-sleep-800/50 border-2 border-transparent text-center transition-all hover:bg-sleep-700/50">
-                            <span class="font-semibold text-lg">🔊 Tinnitus</span>
-                            <p class="text-sleep-300 text-sm mt-2">Broadband masking with mid-forward presence</p>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Infant safety note (shown only when baby audience selected) -->
+                <!-- Infant safety note (always visible) -->
                 <div id="baby-safety-note" class="mb-8 rounded-xl bg-sleep-800/50 border border-sleep-600 p-4">
-                    <p class="text-sleep-200 text-sm font-medium mb-1">🍼 Infant hearing safety</p>
+                    <p class="text-sleep-200 text-sm font-medium mb-1">🍼 Playing noise near infants</p>
                     <p class="text-sleep-300 text-sm">
                         Keep playback volume at or below 50 dBA (soft shower level), place the speaker
                         ~7 ft (200 cm) from the baby, never in or on the crib, and use the lowest
@@ -303,11 +230,11 @@
                     </p>
                 </div>
 
-                <!-- Spectral Preset (optional) -->
+                <!-- Spectral Preset (primary sound control) -->
                 <div class="mb-8">
                     <label class="block text-sleep-200 text-sm font-medium mb-3">
                         Spectral Preset
-                        <span class="text-sleep-400 font-normal ml-2">Optional — analysis-derived competitor profiles</span>
+                        <span class="text-sleep-400 font-normal ml-2">Analysis-derived sound profiles — pick one, or use a noise-type quick pick above</span>
                     </label>
                     <select id="preset-select" onchange="selectPreset(this.value)"
                             class="w-full bg-sleep-900/50 border border-sleep-600/30 rounded-xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-sleep-400/50">
@@ -490,17 +417,13 @@
         <!-- Footer -->
         <footer class="text-center mt-16 text-sleep-400 text-sm">
             <p>Generates broadcast-quality 48kHz/24-bit FLAC audio</p>
-            <p class="mt-2">Professional DSP processing with audience-optimized EQ</p>
+            <p class="mt-2">Professional DSP processing with analysis-tuned spectral presets</p>
         </footer>
     </div>
 
     <script>
         // State
         let selectedNoiseType = 'pink';
-        let selectedBrownVariant = 'classic';
-        let selectedAudience = 'baby';
-        let selectedTexture = 'smooth';
-        let selectedProfile = 'standard';
         let selectedPreset = '';
         let correlationAuto = true;
         let presetDescriptions = {};
@@ -536,6 +459,12 @@
             selectedPreset = id;
             document.getElementById('preset-desc').textContent =
                 id && presetDescriptions[id] ? presetDescriptions[id] : '';
+            // A preset is the primary control: deselect the noise-type quick picks
+            if (id) {
+                document.querySelectorAll('.noise-card').forEach(card => {
+                    card.classList.remove('selected');
+                });
+            }
         }
 
         // Stereo correlation controls
@@ -555,92 +484,20 @@
             return parseFloat(document.getElementById('correlation-slider').value);
         }
 
-        // Noise type selection
+        // Noise type selection (quick pick for the family's preset alias)
         function selectNoiseType(type) {
             selectedNoiseType = type;
+
+            // Picking a noise type clears any preset selection (and vice versa)
+            selectedPreset = '';
+            document.getElementById('preset-select').value = '';
+            document.getElementById('preset-desc').textContent = '';
 
             // Update UI
             document.querySelectorAll('.noise-card').forEach(card => {
                 card.classList.remove('selected');
             });
             document.getElementById(`noise-${type}`).classList.add('selected');
-
-            // Show/hide brown variant section
-            const brownSection = document.getElementById('brown-variant-section');
-            if (type === 'brown') {
-                brownSection.classList.remove('hidden');
-            } else {
-                brownSection.classList.add('hidden');
-            }
-
-            // Show/hide sound profile section (white noise only)
-            const profileSection = document.getElementById('profile-section');
-            if (type === 'white') {
-                profileSection.classList.remove('hidden');
-            } else {
-                profileSection.classList.add('hidden');
-            }
-        }
-
-        // Audience selection
-        function selectAudience(audience) {
-            selectedAudience = audience;
-
-            document.getElementById('audience-baby').classList.remove('border-sleep-400');
-            document.getElementById('audience-baby').classList.add('border-transparent');
-            document.getElementById('audience-adult').classList.remove('border-sleep-400');
-            document.getElementById('audience-adult').classList.add('border-transparent');
-
-            document.getElementById(`audience-${audience}`).classList.remove('border-transparent');
-            document.getElementById(`audience-${audience}`).classList.add('border-sleep-400');
-
-            // Show/hide infant safety note
-            const safetyNote = document.getElementById('baby-safety-note');
-            if (audience === 'baby') {
-                safetyNote.classList.remove('hidden');
-            } else {
-                safetyNote.classList.add('hidden');
-            }
-        }
-
-        // Texture selection
-        function selectTexture(texture) {
-            selectedTexture = texture;
-
-            document.getElementById('texture-smooth').classList.remove('border-sleep-400');
-            document.getElementById('texture-smooth').classList.add('border-transparent');
-            document.getElementById('texture-raw').classList.remove('border-sleep-400');
-            document.getElementById('texture-raw').classList.add('border-transparent');
-
-            document.getElementById(`texture-${texture}`).classList.remove('border-transparent');
-            document.getElementById(`texture-${texture}`).classList.add('border-sleep-400');
-        }
-
-        // Brown variant selection
-        function selectBrownVariant(variant) {
-            selectedBrownVariant = variant;
-
-            // Update UI
-            document.getElementById('brown-deep').classList.remove('border-sleep-400');
-            document.getElementById('brown-deep').classList.add('border-transparent');
-            document.getElementById('brown-classic').classList.remove('border-sleep-400');
-            document.getElementById('brown-classic').classList.add('border-transparent');
-
-            document.getElementById(`brown-${variant}`).classList.remove('border-transparent');
-            document.getElementById(`brown-${variant}`).classList.add('border-sleep-400');
-        }
-
-        // Sound profile selection (white noise only)
-        function selectProfile(profile) {
-            selectedProfile = profile;
-
-            ['standard', 'classic', 'tinnitus'].forEach(p => {
-                document.getElementById(`profile-${p}`).classList.remove('border-sleep-400');
-                document.getElementById(`profile-${p}`).classList.add('border-transparent');
-            });
-
-            document.getElementById(`profile-${profile}`).classList.remove('border-transparent');
-            document.getElementById(`profile-${profile}`).classList.add('border-sleep-400');
         }
 
         // Duration controls
@@ -723,10 +580,6 @@
                         noise_type: noiseType,
                         duration: duration,
                         seed: seed,
-                        brown_variant: selectedBrownVariant,
-                        audience: selectedAudience,
-                        texture: selectedTexture,
-                        profile: selectedProfile,
                         preset: selectedPreset || null,
                         correlation: currentCorrelation()
                     })
@@ -838,8 +691,10 @@
 
             // Update download info
             const duration = parseInt(document.getElementById('duration-slider').value);
+            const soundName = selectedPreset ||
+                `${selectedNoiseType.charAt(0).toUpperCase() + selectedNoiseType.slice(1)} noise`;
             document.getElementById('download-info').textContent =
-                `${selectedNoiseType.charAt(0).toUpperCase() + selectedNoiseType.slice(1)} noise (${selectedAudience}) - ${formatDuration(duration)} - High-quality FLAC`;
+                `${soundName} - ${formatDuration(duration)} - High-quality FLAC`;
         }
 
         function showError(message) {

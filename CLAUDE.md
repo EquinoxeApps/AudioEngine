@@ -20,13 +20,10 @@ AudioEngine/
 ├── spectrum.py         # Parametric spectral core (see below)
 ├── match.py            # Match mode + closed-loop verification
 ├── presets.py          # Named preset library (competitor-cluster derived)
-├── legacy_curves.py    # Measured pre-refactor curves (generated, do not edit)
 ├── fit_presets.py      # Dev tool: grid-fit preset params to cluster medians
-├── capture_baselines.py# Dev tool: render + analyze regression baselines
 ├── verify.py           # `python verify.py ...` == `python app.py --verify ...`
 ├── final_verification.py  # Full verification suite, writes report/
 ├── test_engine.py      # unittest suite
-├── baselines/          # Pre-refactor analyzer JSONs (renders regenerable)
 ├── corrections.json    # Stored closed-loop spectral corrections
 ├── web_app.py          # Flask web application
 ├── templates/index.html# Web UI
@@ -42,7 +39,7 @@ AudioEngine/
   (infrasonic high-pass, default 8 Hz). `spec.gain_db(freqs)` returns the
   magnitude response in dB, anchored to 0 dB at 1 kHz.
 - **`curve_from_bands(bands)`** builds a gain curve from measured 1/3-octave
-  band levels (analyzer JSON or legacy baselines). Interpolates in
+  band levels (analyzer JSON). Interpolates in
   log-frequency/dB, converts band-integrated levels to a PSD response
   (removes the +3 dB/oct third-octave bandwidth tilt), and treats bands at or
   below -90 dBFS as ceilings ("at most this level", never chased - that's
@@ -60,29 +57,27 @@ AudioEngine/
 
 ### Engine modes (`BabyNoiseEngineOptimized`)
 
-First match wins: `match_target` > `preset` > `spec` > legacy.
+First match wins: `match_target` > `preset` > `spec` > noise-family alias.
 
-- **legacy** (default): `noise_type`/`audience`/`profile`/`brown_variant` map
-  onto measured pre-refactor curves (`legacy_curves.py`, captured from the
-  old engine's 300 s renders - see `baselines/`), so existing behavior is
-  preserved by construction and verified against the baseline analyses.
 - **preset**: `--preset <id>`; a `SpectrumSpec` + LUFS + correlation target
   from `presets.py`.
 - **spec**: `--slope ...` parametric mode from CLI options.
 - **match**: `--match analysis.json`; reproduces a measured spectrum.
+- **alias** (default): a bare `noise_type` (`white`/`pink`/`brown`) resolves
+  to its preset via `NOISE_PRESET_ALIASES` in `app.py` and renders in preset
+  mode: `white` → `white_dark`, `pink` → `pink_textbook`,
+  `brown` → `brown_standard`.
 
-### Downstream chain (unchanged)
+### Downstream chain
 
 1. Deterministic PRNG (SHA-256 seed hashing); three sources per chunk
 2. Spectral shaping + correlation blending (SpectralProcessor)
-3. Organic dynamics (smooth texture only): spectral drift, stereo wander,
-   amplitude breathing (adult line only)
-4. Two-pass BS.1770-4 LUFS normalization
-5. True-peak lookahead limiter (4x oversampled, -1 dBTP ceiling, soft knee)
-6. 5-second squared fades
+3. Two-pass BS.1770-4 LUFS normalization
+4. True-peak lookahead limiter (4x oversampled, -1 dBTP ceiling, soft knee)
+5. 5-second squared fades
 
-Output: 48 kHz / 24-bit stereo FLAC, 1 min - 12 h. Same parameters + same
-seed = bit-identical file.
+Output is stationary by construction. 48 kHz / 24-bit stereo FLAC, 1 min -
+12 h. Same parameters + same seed = bit-identical file.
 
 ### Stereo correlation
 
@@ -102,6 +97,15 @@ parameters, then `tune_presets.py` refines them with the analyzer in the
 loop so each preset measures like its cluster. Nominal spec slopes are
 steeper than measured where a plateau dilutes the analyzer's fit range;
 "measures" is the analyzer-fitted slope of the render.
+
+Presets are the only product: a bare noise family is just an alias for one
+of them (`NOISE_PRESET_ALIASES` in `app.py`):
+
+| Noise family | Alias for |
+|---|---|
+| `white` | `white_dark` |
+| `pink` | `pink_textbook` |
+| `brown` | `brown_standard` |
 
 | Preset id | Measures (dB/oct) | Knee | LUFS | rho | Character |
 |---|---|---|---|---|---|
@@ -131,7 +135,7 @@ ceilings, never chased (codec/noise floor).
 ```bash
 python verify.py --preset pink_deep
 python verify.py --match analysis.json --match-index 3
-python verify.py --noise brown --brown-deep        # legacy configs too
+python verify.py --noise brown        # via the brown_standard alias
 ```
 
 Renders a 300 s test file, runs the noise-analysis tool (path configured at
@@ -154,9 +158,9 @@ mono - do not compensate).
 ### Command line
 
 ```bash
-python app.py                                  # 30 min pink (legacy default, baby)
-python app.py --noise white --adult --profile tinnitus
-python app.py --brown-deep --duration '2 hours'
+python app.py                                  # 30 min pink (pink_textbook alias)
+python app.py --noise white                    # white_dark alias
+python app.py --noise brown --duration '2 hours'
 python app.py --preset pink_deep --seed 12345
 python app.py --list-presets
 python app.py --slope -8 --plateau 100 --lowpass-knee 2000 --lowpass-order 4 \
@@ -171,8 +175,8 @@ python app.py --verify --preset brown_standard
 python web_app.py   # http://127.0.0.1:5000
 ```
 
-Noise-type cards, brown variant, white profiles, audience/texture toggles all
-behave as before; new: preset dropdown and stereo-correlation control.
+Noise-type cards are quick picks for the family aliases; the preset dropdown
+is the primary control, plus a stereo-correlation control.
 
 ### Programmatic
 
@@ -187,9 +191,9 @@ engine = BabyNoiseEngineOptimized(
 )
 engine.generate_and_save_optimized('output.flac')
 
-# Legacy behavior is unchanged:
-engine = BabyNoiseEngineOptimized(noise_type='brown', brown_variant='deep',
-                                  duration_str='30 mins')
+# Bare noise family renders via its preset alias (preset mode):
+engine = BabyNoiseEngineOptimized(noise_type='brown', duration_str='30 mins')
+assert engine.preset_id == 'brown_standard'
 ```
 
 ## Tests
@@ -200,12 +204,13 @@ engine = BabyNoiseEngineOptimized(noise_type='brown', brown_variant='deep',
 
 Covers SpectrumSpec gain-curve construction, chunk-seam continuity
 (sample-exact chunked vs one-shot), determinism (identical bytes per seed),
+noise-family → preset alias resolution (and TypeError for removed kwargs),
 correlation targeting (broadband/mono/wide/per-band/negative, legacy width
 mapping), and match-mode JSON parsing (single object, array+index,
 substring, ambiguity errors).
 
-`final_verification.py` runs the whole closed loop over every legacy config,
-every preset, and one match per competitor JSON, writing tables to `report/`.
+`final_verification.py` runs the whole closed loop over every preset and one
+match per competitor JSON, writing tables to `report/`.
 
 ## Dependencies
 

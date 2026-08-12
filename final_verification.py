@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Final full verification: every legacy config, every preset, and one
-match-mode reproduction per competitor JSON. Saves text tables to report/
-and a summary JSON for the final report."""
+"""Final full verification: every preset and one match-mode reproduction per
+competitor JSON. Saves text tables to report/ and a summary JSON for the
+final report."""
 
 import json
 import os
@@ -13,21 +13,6 @@ from presets import PRESETS
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'report')
 os.makedirs(OUT, exist_ok=True)
-
-LEGACY = [
-    ("white_baby_standard", dict(noise_type='white', audience='baby', profile='standard')),
-    ("white_baby_classic", dict(noise_type='white', audience='baby', profile='classic')),
-    ("white_baby_tinnitus", dict(noise_type='white', audience='baby', profile='tinnitus')),
-    ("white_adult_standard", dict(noise_type='white', audience='adult', profile='standard')),
-    ("white_adult_classic", dict(noise_type='white', audience='adult', profile='classic')),
-    ("white_adult_tinnitus", dict(noise_type='white', audience='adult', profile='tinnitus')),
-    ("pink_baby", dict(noise_type='pink', audience='baby')),
-    ("pink_adult", dict(noise_type='pink', audience='adult')),
-    ("brown_classic_baby", dict(noise_type='brown', audience='baby', brown_variant='classic')),
-    ("brown_classic_adult", dict(noise_type='brown', audience='adult', brown_variant='classic')),
-    ("brown_deep_baby", dict(noise_type='brown', audience='baby', brown_variant='deep')),
-    ("brown_deep_adult", dict(noise_type='brown', audience='adult', brown_variant='deep')),
-]
 
 MATCHES = [
     ("match_white", r'C:\Users\alexa\Downloads\white_noise_analysis.json',
@@ -69,8 +54,6 @@ def run(name, kwargs):
 
 
 summary = {}
-for name, kw in LEGACY:
-    summary[name] = run(f'legacy_{name}', kw)
 for pid in PRESETS:
     summary[f'preset_{pid}'] = run(f'preset_{pid}',
                                    dict(preset=pid, noise_type=pid.split('_')[0]))

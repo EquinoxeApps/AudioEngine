@@ -16,6 +16,11 @@ tables in `report/*.txt`, machine-readable summary in `report/summary.json`).
 
 ## Legacy regression gate (vs pre-refactor baselines)
 
+> **Note (2026-08-12): retired.** Legacy mode was removed together with the
+> audience/texture/profile/brown-variant concepts; bare noise types are now
+> aliases for presets. The legacy gate below is kept as a historical record —
+> the baselines and `legacy_curves.py` it references live on in git history.
+
 Baselines captured before refactoring (`baselines/`, 300 s renders of the old
 engine). The new engine reproduces them from measured 1/3-octave curves.
 

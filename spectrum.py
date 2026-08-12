@@ -8,7 +8,7 @@ Replaces the per-noise-type IIR filter banks with a single parametric model:
   low-end plateau, high-frequency low-pass knee, parametric band boosts,
   infrasonic high-pass).
 - ``curve_from_bands`` builds a gain curve from measured 1/3-octave band
-  levels (analyzer JSON) for match mode and legacy-profile reproduction.
+  levels (analyzer JSON) for match mode.
 - ``SpectralProcessor`` applies a gain curve to streamed audio via
   overlap-save FFT convolution (exact linear convolution, so chunk seams are
   sample-perfect) and blends a shared noise bed with independent per-channel
@@ -125,7 +125,7 @@ def peaking_response_db(freqs, f0, gain_db, q, sample_rate=48000):
 
 
 # ---------------------------------------------------------------------------
-# Gain curve from measured 1/3-octave bands (match mode / legacy profiles)
+# Gain curve from measured 1/3-octave bands (match mode)
 # ---------------------------------------------------------------------------
 
 def _smooth_log_domain(log_f, vals_db, width_bins=5):
