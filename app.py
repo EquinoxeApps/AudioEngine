@@ -20,7 +20,7 @@ import json
 import os
 from datetime import datetime
 
-from spectrum import (SpectrumSpec, SpectralProcessor,
+from spectrum import (SpectrumSpec, SpectralProcessor, curve_fingerprint,
                       load_corrections, apply_stored_correction)
 
 CORRECTIONS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'corrections.json')
@@ -252,11 +252,17 @@ class BabyNoiseEngineOptimized:
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
                  peak_limit_dbfs=-1.0, target_lufs=None, stereo_width=None, seed=None,
                  spec=None, preset=None, match_target=None, correlation=None,
-                 correlation_bands=None):
+                 correlation_bands=None, vary=None):
         if sample_rate not in self.SUPPORTED_SAMPLE_RATES:
             raise ValueError(f"Unsupported sample rate: {sample_rate}")
         if bit_depth not in self.SUPPORTED_BIT_DEPTHS:
             raise ValueError(f"Unsupported bit depth: {bit_depth}")
+
+        self.vary = float(vary) if vary else 0.0
+        if not (0.0 <= self.vary <= 1.0):
+            raise ValueError(f"vary must be in [0, 1], got {vary}")
+        if self.vary > 0 and (match_target is not None or spec is not None):
+            raise ValueError("vary applies to presets only, not match or spec mode")
 
         self.noise_type = noise_type.lower()
         self.duration_seconds = self._parse_duration(duration_str)
@@ -264,6 +270,14 @@ class BabyNoiseEngineOptimized:
         self.bit_depth = bit_depth
         self.channels = 2  # Stereo
         self.peak_limit_dbfs = peak_limit_dbfs
+
+        # Initialize random number generator with deterministic seed for reproducibility
+        # Uses stable SHA-256 hash instead of Python's str.__hash__() which varies per process
+        if seed is not None:
+            self.base_seed = int(seed) & 0x7FFFFFFF
+        else:
+            self.base_seed = stable_seed(f"{noise_type}|{duration_str}|{sample_rate}|{bit_depth}")
+        self.rng = np.random.default_rng(self.base_seed)
 
         # --- Resolve the spectral target and stereo correlation ------------
         # correlation: target interchannel rho in [-1, 1]. The legacy
@@ -297,14 +311,27 @@ class BabyNoiseEngineOptimized:
             self.preset_id = preset
             # The noise family follows the preset (metadata, filenames)
             self.noise_type = preset.split('_')[0]
-            gain_fn = preset_gain_fn(p)
             # render_lufs_offset compensates the analyzer-vs-engine meter bias
             # seen on extreme sub-heavy content (the gate checks 'lufs').
-            lufs_default = p['lufs'] + p.get('render_lufs_offset', 0.0)
-            if corr is None:
-                corr = p.get('correlation', 0.0)
-            if corr_bands is None:
-                corr_bands = p.get('correlation_bands')
+            if self.vary > 0:
+                # Seeded variation: sample_variation composes the stored
+                # correction FIRST, then the perturbation; varied curves get
+                # no stored corrections of their own (skipped below).
+                from variation import sample_variation
+                gain_fn, v_lufs, v_corr, v_corr_bands, _ = \
+                    sample_variation(preset, self.base_seed, self.vary)
+                lufs_default = v_lufs + p.get('render_lufs_offset', 0.0)
+                if corr is None:
+                    corr = v_corr
+                if corr_bands is None:
+                    corr_bands = v_corr_bands
+            else:
+                gain_fn = preset_gain_fn(p)
+                lufs_default = p['lufs'] + p.get('render_lufs_offset', 0.0)
+                if corr is None:
+                    corr = p.get('correlation', 0.0)
+                if corr_bands is None:
+                    corr_bands = p.get('correlation_bands')
         else:  # spec
             self.mode = 'spec'
             gain_fn = spec.gain_db
@@ -324,11 +351,16 @@ class BabyNoiseEngineOptimized:
 
         self.target_lufs = target_lufs if target_lufs is not None else lufs_default
 
-        # Apply a stored closed-loop correction for this exact curve, if present
-        store = load_corrections(CORRECTIONS_PATH)
-        gain_fn, self.curve_fingerprint, had_correction = apply_stored_correction(gain_fn, store)
-        if had_correction:
-            print(f"Applying stored spectral correction {self.curve_fingerprint}")
+        # Apply a stored closed-loop correction for this exact curve, if present.
+        # Varied curves skip this: sample_variation already composed the base
+        # preset's correction, and varied fingerprints are never stored.
+        if self.vary > 0:
+            self.curve_fingerprint = curve_fingerprint(gain_fn)
+        else:
+            store = load_corrections(CORRECTIONS_PATH)
+            gain_fn, self.curve_fingerprint, had_correction = apply_stored_correction(gain_fn, store)
+            if had_correction:
+                print(f"Applying stored spectral correction {self.curve_fingerprint}")
 
         # --- Basic sizing ---------------------------------------------------
         self.total_samples = int(self.duration_seconds * self.sample_rate)
@@ -349,14 +381,6 @@ class BabyNoiseEngineOptimized:
             correlation=self.correlation,
             correlation_bands=self.correlation_bands)
 
-        # Initialize random number generator with deterministic seed for reproducibility
-        # Uses stable SHA-256 hash instead of Python's str.__hash__() which varies per process
-        if seed is not None:
-            self.base_seed = int(seed) & 0x7FFFFFFF
-        else:
-            self.base_seed = stable_seed(f"{noise_type}|{duration_str}|{sample_rate}|{bit_depth}")
-        self.rng = np.random.default_rng(self.base_seed)
-
         # Initialize LUFS measurement state with ring buffer (prevents O(n²) memory growth)
         self._init_lufs_state()
 
@@ -372,7 +396,8 @@ class BabyNoiseEngineOptimized:
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
         print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (true-peak, 4x oversampled)")
-        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS")
+        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS"
+              + (f", vary {self.vary:.2f}" if self.vary > 0 else ""))
         if self.correlation_bands is not None:
             lo, mid, hi = self.correlation_bands
             print(f"Correlation targets: low={lo:.2f} mid={mid:.2f} high={hi:.2f}")
@@ -727,6 +752,8 @@ class BabyNoiseEngineOptimized:
                 comment += f', Preset: {self.preset_id}'
             elif self.mode == 'match':
                 comment += f', Match: {self.match_name}'
+            if self.vary > 0:
+                comment += f', Vary: {self.vary:.2f}'
             audio_file['COMMENT'] = comment
             audio_file['ENCODER'] = 'Baby Noise Engine Optimized v3.0'
             audio_file.save()
@@ -759,7 +786,8 @@ def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
         )
 
         name = engine.preset_id if engine.mode == 'preset' else engine.noise_type
-        filename = output or f"{name}_noise_{duration.replace(' ', '_')}_optimized.flac"
+        vary_tag = f"_vary{int(round(engine.vary * 100))}" if engine.vary > 0 else ""
+        filename = output or f"{name}_noise_{duration.replace(' ', '_')}{vary_tag}_optimized.flac"
         engine.generate_and_save_optimized(filename, progress_callback if show_progress else None)
 
         return filename
@@ -805,6 +833,8 @@ def _build_arg_parser():
     p.add_argument('--hp', type=float, default=8.0, help='infrasonic high-pass corner (Hz)')
     # Presets and match mode
     p.add_argument('--preset', default=None, help='preset id (see --list-presets)')
+    p.add_argument('--vary', type=float, default=None, metavar='AMOUNT',
+                   help='seeded spectral variation 0-1 (presets only)')
     p.add_argument('--list-presets', action='store_true', help='list presets and exit')
     p.add_argument('--match', default=None, metavar='ANALYSIS.json',
                    help='reproduce a measured spectrum from an analyzer JSON')
@@ -857,6 +887,10 @@ if __name__ == "__main__":
         print("error: --save-preset requires --match")
         raise SystemExit(2)
 
+    if args.vary is not None and (args.match or args.slope is not None):
+        print("error: --vary applies to presets only, not --match or --slope")
+        raise SystemExit(2)
+
     if args.match:
         from match import load_match_target
         target = load_match_target(args.match, index=args.match_index,
@@ -891,7 +925,8 @@ if __name__ == "__main__":
         from match import verify_engine_kwargs
         verify_engine_kwargs(noise_type=noise_type,
                              stereo_width=args.stereo_width, correlation=args.correlation,
-                             target_lufs=args.lufs, **engine_kwargs)
+                             target_lufs=args.lufs, seed=args.seed, vary=args.vary,
+                             **engine_kwargs)
         raise SystemExit(0)
 
     filename = main_optimized(
@@ -902,6 +937,7 @@ if __name__ == "__main__":
         seed=args.seed,
         target_lufs=args.lufs,
         correlation=args.correlation,
+        vary=args.vary,
         output=args.output,
         **engine_kwargs,
     )

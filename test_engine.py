@@ -399,6 +399,105 @@ class TestCustomPresets(unittest.TestCase):
         self.assertEqual(len(entry['bands']), 31)
 
 
+class TestVariation(unittest.TestCase):
+    """--vary: seeded spectral variation within family envelopes."""
+
+    def _render_bytes(self, tmp, name, **kw):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(duration_str='3 sec', **kw)
+        p = os.path.join(tmp, name)
+        e.generate_and_save_optimized(p)
+        with open(p, 'rb') as fh:
+            return fh.read()
+
+    def test_same_seed_same_vary_identical_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            b0 = self._render_bytes(td, 'a.flac', preset='white_dark', seed=7, vary=0.5)
+            b1 = self._render_bytes(td, 'b.flac', preset='white_dark', seed=7, vary=0.5)
+        self.assertEqual(b0, b1)
+
+    def test_vary_zero_is_identical_to_no_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            b0 = self._render_bytes(td, 'a.flac', preset='white_dark', seed=7)
+            b1 = self._render_bytes(td, 'b.flac', preset='white_dark', seed=7, vary=0.0)
+        self.assertEqual(b0, b1)
+
+    def test_different_vary_differs(self):
+        with tempfile.TemporaryDirectory() as td:
+            b0 = self._render_bytes(td, 'a.flac', preset='white_dark', seed=7, vary=0.2)
+            b1 = self._render_bytes(td, 'b.flac', preset='white_dark', seed=7, vary=0.6)
+        self.assertNotEqual(b0, b1)
+
+    def test_sample_variation_pure(self):
+        from variation import sample_variation
+        c = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
+        fn1, lufs1, corr1, cb1, _ = sample_variation('pink_classic_deep', 42, 0.5)
+        fn2, lufs2, corr2, cb2, _ = sample_variation('pink_classic_deep', 42, 0.5)
+        np.testing.assert_allclose(fn1(c), fn2(c), atol=1e-12)
+        self.assertEqual((lufs1, corr1, cb1), (lufs2, corr2, cb2))
+        fn3, *_ = sample_variation('pink_classic_deep', 43, 0.5)
+        self.assertGreater(np.max(np.abs(fn1(c) - fn3(c))), 0.01)
+
+    def test_vary_zero_returns_base_target(self):
+        from presets import PRESETS, preset_gain_fn
+        from spectrum import load_corrections, apply_stored_correction
+        from variation import sample_variation, CORRECTIONS_PATH
+        c = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
+        p = PRESETS['white_dark']
+        base_fn, _, _ = apply_stored_correction(
+            preset_gain_fn(p), load_corrections(CORRECTIONS_PATH))
+        fn, lufs, corr, cb, _ = sample_variation('white_dark', 42, 0.0)
+        np.testing.assert_allclose(fn(c), base_fn(c), atol=1e-9)
+        self.assertEqual(lufs, p['lufs'])
+        self.assertEqual(corr, p['correlation'])
+        self.assertEqual(cb, p.get('correlation_bands'))
+
+    def test_envelope_clamp_edge_presets(self):
+        from envelopes import FAMILY_ENVELOPES
+        from variation import sample_variation, predict_fitted_slope
+        for pid in ('brown_abyss', 'white_velvet', 'pink_thick'):
+            lo, hi = FAMILY_ENVELOPES[pid.split('_')[0]]['slope']
+            for seed in range(20):
+                fn, *_ = sample_variation(pid, seed, 1.0)
+                slope = predict_fitted_slope(fn)
+                self.assertGreaterEqual(slope, lo - 1e-9, msg=f'{pid} seed {seed}')
+                self.assertLessEqual(slope, hi + 1e-9, msg=f'{pid} seed {seed}')
+
+    def test_lufs_and_corr_clamps(self):
+        from envelopes import FAMILY_ENVELOPES
+        from variation import sample_variation
+        for pid in ('white_dark', 'pink_classic_deep', 'brown_standard',
+                    'brown_lounge', 'white_velvet'):
+            env = FAMILY_ENVELOPES[pid.split('_')[0]]
+            for seed in range(10):
+                _, lufs, corr, cb, _ = sample_variation(pid, seed, 1.0)
+                self.assertGreaterEqual(lufs, env['lufs'][0] - 1e-9)
+                self.assertLessEqual(lufs, env['lufs'][1] + 1e-9)
+                self.assertGreaterEqual(corr, max(env['corr'][0], -1.0) - 1e-9)
+                self.assertLessEqual(corr, min(env['corr'][1], 1.0) + 1e-9)
+                if cb is not None:
+                    for r in cb:
+                        self.assertTrue(-1.0 <= r <= 1.0)
+
+    def test_vary_rejected_with_spec_and_match(self):
+        from app import BabyNoiseEngineOptimized
+        with self.assertRaises(ValueError):
+            BabyNoiseEngineOptimized(spec=SpectrumSpec(slope_db_per_octave=-6.0),
+                                     duration_str='2 sec', vary=0.5)
+        from match import target_from_result
+        result = {
+            'file': 'x.mp3',
+            'loudness': {'lufs_integrated': -14.0},
+            'stereo_correlation': {'broadband': 0.5, 'low': 0.5, 'mid': 0.5, 'high': 0.5},
+            'spectral': {'slope_db_per_octave': -6.0},
+            'third_octave_bands': [{'center_hz': c, 'level_dbfs': -40.0}
+                                   for c in THIRD_OCTAVE_CENTERS],
+        }
+        with self.assertRaises(ValueError):
+            BabyNoiseEngineOptimized(match_target=target_from_result(result),
+                                     duration_str='2 sec', vary=0.5)
+
+
 class TestMatchParsing(unittest.TestCase):
     def _write(self, obj):
         fd, path = tempfile.mkstemp(suffix='.json')

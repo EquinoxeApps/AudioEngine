@@ -267,6 +267,18 @@ def _expectations(engine, engine_kwargs):
         # spec slope is steeper where a plateau dilutes the analyzer's fit
         # range), so the slope check is always enforced for presets.
         slope = pdef.get('measured_slope')
+        if getattr(engine, 'vary', 0.0) > 0:
+            # Varied render: the target is the sampled variation itself,
+            # reconstructed without rendering. The slope gate checks the
+            # predicted fit of the sampled curve (analyzer fit range).
+            from variation import sample_variation, predict_fitted_slope
+            curve_fn, s_lufs, _c, _cb, exp_bands = sample_variation(
+                engine.preset_id, engine.base_seed, engine.vary)
+            lufs_exp = engine_kwargs.get('target_lufs')
+            if lufs_exp is None:
+                lufs_exp = s_lufs
+            return (exp_bands, lufs_exp, corr, corr_bands,
+                    predict_fitted_slope(curve_fn), LUFS_TOL)
         if 'bands' in pdef:
             # Band-curve preset: the source measurement is the target,
             # exactly as in match mode. The LUFS gate checks the preset's
@@ -309,7 +321,8 @@ def verify_engine_kwargs(out_dir='outputs', **engine_kwargs):
     os.makedirs(out_dir, exist_ok=True)
     kwargs = dict(engine_kwargs)
     kwargs['duration_str'] = f'{VERIFY_DURATION_S} sec'
-    kwargs['seed'] = VERIFY_SEED
+    if kwargs.get('seed') is None:
+        kwargs['seed'] = VERIFY_SEED
 
     engine = BabyNoiseEngineOptimized(**kwargs)
     expected_bands, lufs_t, corr_t, corr_bands_t, slope_t, lufs_tol = \
@@ -318,6 +331,8 @@ def verify_engine_kwargs(out_dir='outputs', **engine_kwargs):
     title = f"verify {engine.mode}" + \
         (f" {engine.match_name}" if engine.mode == 'match' else
          f" {engine.preset_id}" if engine.mode == 'preset' else ' spec')
+    if getattr(engine, 'vary', 0.0) > 0:
+        title += f" vary={engine.vary:.2f} seed={engine.base_seed}"
 
     flac_path = os.path.join(out_dir, f'verify_{fp}.flac')
     report = None
@@ -345,6 +360,12 @@ def verify_engine_kwargs(out_dir='outputs', **engine_kwargs):
             corr_bands_measured=(corr_m.get('low'), corr_m.get('mid'), corr_m.get('high'))))
 
         if report['ok'] or attempt >= MAX_CORRECTION_PASSES:
+            break
+        if getattr(engine, 'vary', 0.0) > 0:
+            # Varied curves get no stored corrections (their fingerprints are
+            # unique; storing would grow corrections.json unboundedly). A band
+            # failure here is a composition bug, not something to patch.
+            print("varied render failed; no correction pass for varied curves")
             break
         if not report['bands_ok']:
             # Compose with any correction already stored for this curve
