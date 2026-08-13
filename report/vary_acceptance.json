@@ -10,16 +10,16 @@
    "runs": [
     {
      "ok": true,
-     "max_band_delta_50_8k": 0.44,
+     "max_band_delta_50_8k": 0.45,
      "max_band_delta_edges": 0.4,
-     "lufs_delta": 0.08,
+     "lufs_delta": 0.07,
      "corr_delta": 0.0,
      "slope_delta": -0.08,
      "seed": 1
     },
     {
      "ok": true,
-     "max_band_delta_50_8k": 0.49,
+     "max_band_delta_50_8k": 0.5,
      "max_band_delta_edges": 0.24,
      "lufs_delta": 0.09,
      "corr_delta": 0.002,
@@ -28,10 +28,10 @@
     },
     {
      "ok": true,
-     "max_band_delta_50_8k": 0.47,
-     "max_band_delta_edges": 0.31,
+     "max_band_delta_50_8k": 0.46,
+     "max_band_delta_edges": 0.33,
      "lufs_delta": 0.02,
-     "corr_delta": 0.005,
+     "corr_delta": 0.006,
      "slope_delta": -0.06,
      "seed": 19
     }
@@ -51,27 +51,27 @@
    "runs": [
     {
      "ok": true,
-     "max_band_delta_50_8k": 0.15,
-     "max_band_delta_edges": 0.2,
-     "lufs_delta": -0.06,
-     "corr_delta": 0.002,
+     "max_band_delta_50_8k": 0.17,
+     "max_band_delta_edges": 0.43,
+     "lufs_delta": -0.02,
+     "corr_delta": -0.0,
      "slope_delta": 0.0,
      "seed": 1
     },
     {
      "ok": true,
-     "max_band_delta_50_8k": 0.12,
-     "max_band_delta_edges": 0.32,
-     "lufs_delta": -0.06,
-     "corr_delta": 0.001,
+     "max_band_delta_50_8k": 0.14,
+     "max_band_delta_edges": 0.56,
+     "lufs_delta": -0.02,
+     "corr_delta": 0.002,
      "slope_delta": 0.0,
      "seed": 3
     },
     {
      "ok": true,
      "max_band_delta_50_8k": 0.12,
-     "max_band_delta_edges": 1.22,
-     "lufs_delta": -0.06,
+     "max_band_delta_edges": 1.23,
+     "lufs_delta": -0.04,
      "corr_delta": -0.002,
      "slope_delta": -0.01,
      "seed": 4
@@ -80,7 +80,7 @@
    "pairwise_measured_rms": [
     1.75,
     3.31,
-    2.26
+    2.25
    ]
   },
   "brown_standard": {
@@ -92,7 +92,7 @@
    "runs": [
     {
      "ok": true,
-     "max_band_delta_50_8k": 0.62,
+     "max_band_delta_50_8k": 0.63,
      "max_band_delta_edges": 0.2,
      "lufs_delta": 0.06,
      "corr_delta": -0.001,
@@ -102,9 +102,9 @@
     {
      "ok": true,
      "max_band_delta_50_8k": 0.63,
-     "max_band_delta_edges": 0.13,
+     "max_band_delta_edges": 0.14,
      "lufs_delta": 0.06,
-     "corr_delta": 0.0,
+     "corr_delta": 0.001,
      "slope_delta": -0.02,
      "seed": 2
     },
@@ -113,7 +113,7 @@
      "max_band_delta_50_8k": 0.61,
      "max_band_delta_edges": 0.14,
      "lufs_delta": 0.05,
-     "corr_delta": -0.0,
+     "corr_delta": -0.001,
      "slope_delta": -0.02,
      "seed": 5
     }
@@ -137,7 +137,7 @@
    -16.9,
    -16.9,
    -16.9,
-   -16.75
+   -16.64
   ],
   "ok": true
  }

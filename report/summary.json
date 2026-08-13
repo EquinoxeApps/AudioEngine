@@ -1,129 +1,21 @@
 {
- "white_baby_standard": {
-  "ok": true,
-  "max_band_delta_50_8k": 1.12,
-  "max_band_delta_edges": 2.43,
-  "lufs_delta": 0.02,
-  "corr_delta": 0.001,
-  "slope_delta": 0.15,
-  "offset_db": -0.38
- },
- "white_baby_classic": {
-  "ok": true,
-  "max_band_delta_50_8k": 1.22,
-  "max_band_delta_edges": 0.48,
-  "lufs_delta": 0.01,
-  "corr_delta": 0.0,
-  "slope_delta": 0.17,
-  "offset_db": -0.57
- },
- "white_baby_tinnitus": {
-  "ok": true,
-  "max_band_delta_50_8k": 1.2,
-  "max_band_delta_edges": 0.46,
-  "lufs_delta": 0.0,
-  "corr_delta": 0.0,
-  "slope_delta": 0.17,
-  "offset_db": -0.54
- },
- "white_adult_standard": {
-  "ok": true,
-  "max_band_delta_50_8k": 1.15,
-  "max_band_delta_edges": 1.22,
-  "lufs_delta": 0.01,
-  "corr_delta": 0.0,
-  "slope_delta": 0.13,
-  "offset_db": -0.71
- },
- "white_adult_classic": {
-  "ok": true,
-  "max_band_delta_50_8k": 1.12,
-  "max_band_delta_edges": 0.48,
-  "lufs_delta": 0.01,
-  "corr_delta": 0.0,
-  "slope_delta": 0.36,
-  "offset_db": -0.64
- },
- "white_adult_tinnitus": {
-  "ok": true,
-  "max_band_delta_50_8k": 1.12,
-  "max_band_delta_edges": 0.48,
-  "lufs_delta": 0.01,
-  "corr_delta": 0.0,
-  "slope_delta": 0.17,
-  "offset_db": -0.62
- },
- "pink_baby": {
-  "ok": true,
-  "max_band_delta_50_8k": 0.55,
-  "max_band_delta_edges": 0.74,
-  "lufs_delta": -0.13,
-  "corr_delta": 0.003,
-  "slope_delta": 0.27,
-  "offset_db": 0.12
- },
- "pink_adult": {
-  "ok": true,
-  "max_band_delta_50_8k": 0.52,
-  "max_band_delta_edges": 0.71,
-  "lufs_delta": -0.01,
-  "corr_delta": 0.002,
-  "slope_delta": 0.25,
-  "offset_db": 0.11
- },
- "brown_classic_baby": {
-  "ok": true,
-  "max_band_delta_50_8k": 0.5,
-  "max_band_delta_edges": 0.7,
-  "lufs_delta": 0.11,
-  "corr_delta": -0.008,
-  "slope_delta": 0.05,
-  "offset_db": 0.47
- },
- "brown_classic_adult": {
-  "ok": true,
-  "max_band_delta_50_8k": 0.47,
-  "max_band_delta_edges": 0.49,
-  "lufs_delta": 0.05,
-  "corr_delta": -0.007,
-  "slope_delta": 0.07,
-  "offset_db": 0.18
- },
- "brown_deep_baby": {
-  "ok": true,
-  "max_band_delta_50_8k": 0.4,
-  "max_band_delta_edges": 0.57,
-  "lufs_delta": 0.54,
-  "corr_delta": -0.008,
-  "slope_delta": 0.04,
-  "offset_db": 0.76
- },
- "brown_deep_adult": {
-  "ok": true,
-  "max_band_delta_50_8k": 0.42,
-  "max_band_delta_edges": 0.51,
-  "lufs_delta": 0.71,
-  "corr_delta": -0.008,
-  "slope_delta": 0.09,
-  "offset_db": 0.85
- },
  "preset_white_classic": {
   "ok": true,
-  "max_band_delta_50_8k": 0.17,
-  "max_band_delta_edges": 0.35,
-  "lufs_delta": 0.08,
-  "corr_delta": 0.0,
-  "slope_delta": null,
-  "offset_db": -28.8
+  "max_band_delta_50_8k": 0.32,
+  "max_band_delta_edges": 0.36,
+  "lufs_delta": -0.03,
+  "corr_delta": 0.001,
+  "slope_delta": -0.03,
+  "offset_db": -28.7
  },
  "preset_white_dark": {
   "ok": true,
-  "max_band_delta_50_8k": 0.41,
+  "max_band_delta_50_8k": 0.43,
   "max_band_delta_edges": 0.28,
-  "lufs_delta": -0.12,
+  "lufs_delta": 0.06,
   "corr_delta": -0.001,
-  "slope_delta": null,
-  "offset_db": -36.31
+  "slope_delta": -0.04,
+  "offset_db": -43.16
  },
  "preset_pink_textbook": {
   "ok": true,
@@ -131,70 +23,223 @@
   "max_band_delta_edges": 0.17,
   "lufs_delta": -0.05,
   "corr_delta": 0.002,
-  "slope_delta": null,
-  "offset_db": -31.51
+  "slope_delta": -0.03,
+  "offset_db": -31.57
  },
  "preset_pink_deep": {
   "ok": true,
-  "max_band_delta_50_8k": 1.02,
-  "max_band_delta_edges": 0.21,
+  "max_band_delta_50_8k": 0.61,
+  "max_band_delta_edges": 0.18,
   "lufs_delta": 0.16,
   "corr_delta": 0.004,
-  "slope_delta": null,
-  "offset_db": -73.72
+  "slope_delta": 0.03,
+  "offset_db": -66.48
  },
  "preset_pink_warm_432": {
   "ok": true,
-  "max_band_delta_50_8k": 0.33,
+  "max_band_delta_50_8k": 0.37,
   "max_band_delta_edges": 0.32,
-  "lufs_delta": -0.15,
-  "corr_delta": 0.001,
-  "slope_delta": null,
-  "offset_db": -35.18
+  "lufs_delta": 0.01,
+  "corr_delta": -0.0,
+  "slope_delta": -0.02,
+  "offset_db": -40.71
  },
  "preset_brown_standard": {
   "ok": true,
-  "max_band_delta_50_8k": 0.62,
-  "max_band_delta_edges": 0.09,
-  "lufs_delta": -0.06,
-  "corr_delta": -0.001,
-  "slope_delta": null,
-  "offset_db": -46.86
+  "max_band_delta_50_8k": 0.69,
+  "max_band_delta_edges": 0.11,
+  "lufs_delta": 0.07,
+  "corr_delta": 0.0,
+  "slope_delta": 0.05,
+  "offset_db": -54.49
  },
  "preset_brown_abyss": {
   "ok": true,
-  "max_band_delta_50_8k": 0.03,
-  "max_band_delta_edges": 0.0,
+  "max_band_delta_50_8k": 0.5,
+  "max_band_delta_edges": 0.12,
   "lufs_delta": 0.22,
-  "corr_delta": 0.007,
-  "slope_delta": null,
-  "offset_db": -77.94
+  "corr_delta": 0.006,
+  "slope_delta": 0.02,
+  "offset_db": -75.93
+ },
+ "preset_white_velvet": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.36,
+  "max_band_delta_edges": 0.9,
+  "lufs_delta": -0.23,
+  "corr_delta": -0.002,
+  "slope_delta": -0.07,
+  "offset_db": 8.81
+ },
+ "preset_white_star": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.44,
+  "max_band_delta_edges": 1.5,
+  "lufs_delta": -0.06,
+  "corr_delta": -0.01,
+  "slope_delta": 0.07,
+  "offset_db": 0.02
+ },
+ "preset_white_rumble": {
+  "ok": true,
+  "max_band_delta_50_8k": 1.31,
+  "max_band_delta_edges": 0.5,
+  "lufs_delta": -0.1,
+  "corr_delta": 0.011,
+  "slope_delta": 0.1,
+  "offset_db": -0.04
+ },
+ "preset_white_airy": {
+  "ok": true,
+  "max_band_delta_50_8k": 1.16,
+  "max_band_delta_edges": 1.04,
+  "lufs_delta": -0.06,
+  "corr_delta": 0.002,
+  "slope_delta": 0.11,
+  "offset_db": 0.06
+ },
+ "preset_white_balanced": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.28,
+  "max_band_delta_edges": 0.93,
+  "lufs_delta": -0.15,
+  "corr_delta": 0.006,
+  "slope_delta": 0.01,
+  "offset_db": -0.14
+ },
+ "preset_white_drift": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.49,
+  "max_band_delta_edges": 1.0,
+  "lufs_delta": 0.02,
+  "corr_delta": 0.021,
+  "slope_delta": -0.01,
+  "offset_db": 0.02
+ },
+ "preset_white_soft": {
+  "ok": true,
+  "max_band_delta_50_8k": 1.06,
+  "max_band_delta_edges": 0.75,
+  "lufs_delta": -0.04,
+  "corr_delta": 0.001,
+  "slope_delta": -0.0,
+  "offset_db": 0.05
+ },
+ "preset_pink_static_bed": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.52,
+  "max_band_delta_edges": 0.48,
+  "lufs_delta": 0.03,
+  "corr_delta": 0.001,
+  "slope_delta": -0.01,
+  "offset_db": 0.01
+ },
+ "preset_pink_classic_deep": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.03,
+  "max_band_delta_edges": 0.52,
+  "lufs_delta": -0.03,
+  "corr_delta": -0.003,
+  "slope_delta": -0.0,
+  "offset_db": -0.08
+ },
+ "preset_pink_mono": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.23,
+  "max_band_delta_edges": 1.38,
+  "lufs_delta": -0.02,
+  "corr_delta": 0.0,
+  "slope_delta": 0.03,
+  "offset_db": 0.06
+ },
+ "preset_pink_cradle": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.37,
+  "max_band_delta_edges": 0.67,
+  "lufs_delta": -0.17,
+  "corr_delta": -0.004,
+  "slope_delta": -0.07,
+  "offset_db": -0.22
+ },
+ "preset_pink_thick": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.31,
+  "max_band_delta_edges": 0.44,
+  "lufs_delta": -0.01,
+  "corr_delta": 0.006,
+  "slope_delta": 0.03,
+  "offset_db": -0.79
+ },
+ "preset_brown_healing": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.19,
+  "max_band_delta_edges": 0.36,
+  "lufs_delta": 0.03,
+  "corr_delta": 0.002,
+  "slope_delta": 0.11,
+  "offset_db": -0.03
+ },
+ "preset_brown_analog": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.13,
+  "max_band_delta_edges": 1.58,
+  "lufs_delta": 0.37,
+  "corr_delta": 0.0,
+  "slope_delta": -0.01,
+  "offset_db": -1.11
+ },
+ "preset_brown_layered": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.61,
+  "max_band_delta_edges": 1.49,
+  "lufs_delta": -0.03,
+  "corr_delta": 0.008,
+  "slope_delta": 0.0,
+  "offset_db": -0.02
+ },
+ "preset_brown_lounge": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.15,
+  "max_band_delta_edges": 0.33,
+  "lufs_delta": -0.05,
+  "corr_delta": 0.0,
+  "slope_delta": 0.0,
+  "offset_db": 9.92
+ },
+ "preset_brown_depths": {
+  "ok": true,
+  "max_band_delta_50_8k": 0.17,
+  "max_band_delta_edges": 1.15,
+  "lufs_delta": -0.07,
+  "corr_delta": -0.024,
+  "slope_delta": -0.16,
+  "offset_db": 0.13
  },
  "match_white": {
   "ok": true,
   "max_band_delta_50_8k": 0.32,
-  "max_band_delta_edges": 0.7,
+  "max_band_delta_edges": 0.96,
   "lufs_delta": -0.03,
-  "corr_delta": 0.004,
+  "corr_delta": 0.003,
   "slope_delta": 0.02,
-  "offset_db": 0.07
+  "offset_db": 0.0
  },
  "match_pink_432": {
   "ok": true,
   "max_band_delta_50_8k": 0.38,
-  "max_band_delta_edges": 0.51,
-  "lufs_delta": -0.07,
-  "corr_delta": -0.015,
+  "max_band_delta_edges": 1.4,
+  "lufs_delta": -0.06,
+  "corr_delta": -0.011,
   "slope_delta": 0.02,
-  "offset_db": 0.03
+  "offset_db": -0.02
  },
  "match_brown_depths": {
   "ok": true,
-  "max_band_delta_50_8k": 0.22,
-  "max_band_delta_edges": 0.61,
-  "lufs_delta": -0.18,
-  "corr_delta": -0.027,
-  "slope_delta": -0.06,
-  "offset_db": 0.0
+  "max_band_delta_50_8k": 0.17,
+  "max_band_delta_edges": 1.15,
+  "lufs_delta": -0.07,
+  "corr_delta": -0.024,
+  "slope_delta": -0.16,
+  "offset_db": 0.13
  }
 }
