@@ -277,7 +277,7 @@ class TestDeterminism(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             paths = []
             for i in range(2):
-                e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='8 sec',
+                e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='15 sec',
                                              seed=555)
                 p = os.path.join(td, f'det{i}.flac')
                 e.generate_and_save_optimized(p)
@@ -291,7 +291,7 @@ class TestDeterminism(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             paths = []
             for s in (1, 2):
-                e = BabyNoiseEngineOptimized(noise_type='white', duration_str='5 sec',
+                e = BabyNoiseEngineOptimized(noise_type='white', duration_str='15 sec',
                                              seed=s)
                 p = os.path.join(td, f'det{s}.flac')
                 e.generate_and_save_optimized(p)
@@ -341,10 +341,10 @@ class TestCorrelationTargeting(unittest.TestCase):
     def test_legacy_stereo_width_mapping(self):
         """stereo_width 0 -> rho 1, width 1 -> rho 0 (linear)."""
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='15 sec',
                                      stereo_width=0.25)
         self.assertAlmostEqual(e.correlation, 0.75)
-        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='15 sec',
                                      stereo_width=0.0)
         self.assertAlmostEqual(e.correlation, 1.0)
 
@@ -352,13 +352,13 @@ class TestCorrelationTargeting(unittest.TestCase):
 class TestNoiseTypeAliases(unittest.TestCase):
     def test_noise_type_resolves_to_preset(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='2 sec')
+        e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='15 sec')
         self.assertEqual(e.mode, 'preset')
         self.assertEqual(e.preset_id, 'pink_textbook')
-        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='2 sec')
+        e = BabyNoiseEngineOptimized(noise_type='white', duration_str='15 sec')
         self.assertEqual(e.mode, 'preset')
         self.assertEqual(e.preset_id, 'white_dark')
-        e = BabyNoiseEngineOptimized(noise_type='brown', duration_str='2 sec')
+        e = BabyNoiseEngineOptimized(noise_type='brown', duration_str='15 sec')
         self.assertEqual(e.mode, 'preset')
         self.assertEqual(e.preset_id, 'brown_standard')
 
@@ -367,7 +367,7 @@ class TestNoiseTypeAliases(unittest.TestCase):
         for kw in ({'audience': 'baby'}, {'texture': 'raw'},
                    {'profile': 'standard'}, {'brown_variant': 'deep'}):
             with self.assertRaises(TypeError, msg=f"kwarg {kw} should be rejected"):
-                BabyNoiseEngineOptimized(noise_type='pink', duration_str='2 sec', **kw)
+                BabyNoiseEngineOptimized(noise_type='pink', duration_str='15 sec', **kw)
 
 
 class TestBandCurvePresets(unittest.TestCase):
@@ -402,7 +402,7 @@ class TestBandCurvePresets(unittest.TestCase):
         entry = self._bands_entry()
         with mock.patch.dict('presets.PRESETS', {'unit_test_bands': entry}):
             e = BabyNoiseEngineOptimized(preset='unit_test_bands',
-                                         duration_str='2 sec', seed=3)
+                                         duration_str='15 sec', seed=3)
             self.assertEqual(e.mode, 'preset')
             self.assertEqual(e.preset_id, 'unit_test_bands')
             self.assertEqual(e.target_lufs, -16.0)
@@ -479,7 +479,7 @@ class TestCustomPresets(unittest.TestCase):
             # renders through the normal preset path
             with mock.patch.dict('presets.PRESETS', loaded):
                 e = BabyNoiseEngineOptimized(preset='unit_custom',
-                                             duration_str='2 sec', seed=1)
+                                             duration_str='15 sec', seed=1)
                 self.assertEqual(e.mode, 'preset')
                 e.generate_and_save_optimized(os.path.join(td, 'c.flac'))
 
@@ -515,7 +515,7 @@ class TestVariation(unittest.TestCase):
 
     def _render_bytes(self, tmp, name, **kw):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(duration_str='3 sec', **kw)
+        e = BabyNoiseEngineOptimized(duration_str='15 sec', **kw)
         p = os.path.join(tmp, name)
         e.generate_and_save_optimized(p)
         with open(p, 'rb') as fh:
@@ -620,7 +620,7 @@ class TestVariation(unittest.TestCase):
         from app import BabyNoiseEngineOptimized
         with self.assertRaises(ValueError):
             BabyNoiseEngineOptimized(spec=SpectrumSpec(slope_db_per_octave=-6.0),
-                                     duration_str='2 sec', vary=0.5)
+                                     duration_str='15 sec', vary=0.5)
         from match import target_from_result
         result = {
             'file': 'x.mp3',
@@ -632,7 +632,7 @@ class TestVariation(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             BabyNoiseEngineOptimized(match_target=target_from_result(result),
-                                     duration_str='2 sec', vary=0.5)
+                                     duration_str='15 sec', vary=0.5)
 
 
 class TestCorrelationOverrideSemantics(unittest.TestCase):
@@ -640,7 +640,7 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
 
     def test_explicit_correlation_clears_bands(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='15 sec',
                                      correlation=1.0, seed=5)
         self.assertIsNone(e.correlation_bands)
         self.assertEqual(e.correlation, 1.0)
@@ -653,7 +653,7 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
 
     def test_explicit_bands_beat_broadband(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='15 sec',
                                      correlation=0.5,
                                      correlation_bands=(0.1, 0.2, 0.3), seed=5)
         self.assertEqual(tuple(e.correlation_bands), (0.1, 0.2, 0.3))
@@ -663,14 +663,14 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
         from app import BabyNoiseEngineOptimized
         with tempfile.TemporaryDirectory() as td:
             e = BabyNoiseEngineOptimized(preset='pink_classic_deep',
-                                         duration_str='10 sec',
+                                         duration_str='15 sec',
                                          correlation=1.0, seed=5)
             p = os.path.join(td, 'm.flac')
             e.generate_and_save_optimized(p)
             x, _ = sf.read(p)
             np.testing.assert_allclose(x[:, 0], x[:, 1], atol=1e-4)
             e = BabyNoiseEngineOptimized(preset='pink_classic_deep',
-                                         duration_str='10 sec',
+                                         duration_str='15 sec',
                                          correlation=0.0, seed=5)
             p = os.path.join(td, 'w.flac')
             e.generate_and_save_optimized(p)
@@ -681,7 +681,7 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
     def test_expectations_follow_overrides(self):
         from app import BabyNoiseEngineOptimized
         from match import _expectations, target_from_result
-        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='15 sec',
                                      correlation=1.0, seed=5)
         _, lufs, corr, cb, _, _ = _expectations(e, {'preset': 'pink_classic_deep'})
         self.assertEqual((corr, cb), (1.0, (1.0, 1.0, 1.0)))
@@ -696,7 +696,7 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
                                    for c in THIRD_OCTAVE_CENTERS],
         }
         e = BabyNoiseEngineOptimized(match_target=target_from_result(result),
-                                     duration_str='2 sec', correlation=0.9, seed=1)
+                                     duration_str='15 sec', correlation=0.9, seed=1)
         _, _, corr, cb, slope, _ = _expectations(e, {})
         self.assertEqual((corr, cb), (0.9, (0.9, 0.9, 0.9)))
         self.assertEqual(slope, -6.0)
@@ -708,20 +708,20 @@ class TestLufsOffsetComposition(unittest.TestCase):
 
     def test_lufs_override_is_analyzer_facing(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='15 sec',
                                      target_lufs=-18.0, seed=5)
         self.assertEqual(e.analysis_target['lufs'], -18.0)   # gate value
         self.assertAlmostEqual(e.target_lufs, -18.0 + 0.7)   # render value
 
     def test_default_lufs_carries_offset(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='2 sec', seed=5)
+        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='15 sec', seed=5)
         self.assertEqual(e.analysis_target['lufs'], -21.7)
         self.assertAlmostEqual(e.target_lufs, -21.0)
 
     def test_offset_free_presets_unchanged(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='white_dark', duration_str='2 sec',
+        e = BabyNoiseEngineOptimized(preset='white_dark', duration_str='15 sec',
                                      target_lufs=-19.0, seed=5)
         self.assertEqual(e.target_lufs, -19.0)
         self.assertEqual(e.analysis_target['lufs'], -19.0)
@@ -784,10 +784,10 @@ class TestVariationCustomPresets(unittest.TestCase):
             self.assertEqual(len(exp), 31)  # missing centers interpolated
             with tempfile.TemporaryDirectory() as td:
                 e = BabyNoiseEngineOptimized(preset='partial_test',
-                                             duration_str='2 sec', seed=3)
+                                             duration_str='15 sec', seed=3)
                 e.generate_and_save_optimized(os.path.join(td, 'p.flac'))
                 e = BabyNoiseEngineOptimized(preset='partial_test',
-                                             duration_str='2 sec', seed=3, vary=0.5)
+                                             duration_str='15 sec', seed=3, vary=0.5)
                 e.generate_and_save_optimized(os.path.join(td, 'pv.flac'))
 
     def test_lufs_clamp_never_moves_base(self):
@@ -807,6 +807,68 @@ class TestVariationCustomPresets(unittest.TestCase):
             _, le, ce, _, _ = sample_variation(pid, 7, 1e-4)
             self.assertAlmostEqual(le, l0, delta=0.02, msg=pid)
             self.assertAlmostEqual(ce, c0, delta=0.02, msg=pid)
+
+
+class TestFadesAndDuration(unittest.TestCase):
+    """F7: true 5 s fades (global sample position) + minimum duration."""
+
+    def test_fades_span_chunks(self):
+        """First/last 5 s follow the squared ramp; the body is unfaded."""
+        import soundfile as sf
+        from app import BabyNoiseEngineOptimized
+        with tempfile.TemporaryDirectory() as td:
+            # flat spectrum: short correlation time, so per-frame RMS tracks
+            # the fade envelope tightly
+            e = BabyNoiseEngineOptimized(spec=SpectrumSpec(slope_db_per_octave=0.0),
+                                         duration_str='30 sec', target_lufs=-20.0,
+                                         seed=5)
+            p = os.path.join(td, 'f.flac')
+            e.generate_and_save_optimized(p)
+            x, fs = sf.read(p)
+        frame = int(0.1 * fs)
+        mono = x[:, 0]
+        nfr = len(mono) // frame
+        rms = np.sqrt(np.mean(mono[:nfr * frame].reshape(nfr, frame) ** 2, axis=1))
+        body = np.median(rms[100:200])  # 10-20 s: unfaded body
+        t = (np.arange(50) + 0.5) * 0.1
+        # fade-in over the first 5 s (50 frames), spanning five 1 s chunks
+        np.testing.assert_allclose(rms[:50] / body, (t / 5.0) ** 2, atol=0.08)
+        # fade-out over the last 5 s
+        np.testing.assert_allclose(rms[-50:] / body, ((5.0 - t) / 5.0) ** 2, atol=0.08)
+        # samples between the fades are unfaded
+        self.assertLess(np.abs(rms[50:250] / body - 1.0).max(), 0.10)
+
+    def test_min_duration_enforced(self):
+        from app import BabyNoiseEngineOptimized
+        with self.assertRaises(ValueError) as ctx:
+            BabyNoiseEngineOptimized(noise_type='pink', duration_str='10 sec')
+        self.assertIn('at least', str(ctx.exception))
+        with self.assertRaises(ValueError):
+            BabyNoiseEngineOptimized(noise_type='pink', duration_str='0.2 min')
+
+
+class TestLufsMeter(unittest.TestCase):
+    """F8: every 100 ms hop is metered; non-48 kHz construction raises."""
+
+    def test_lufs_meter_counts_every_hop(self):
+        """10 windows per second of audio (after the first 400 ms window)."""
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(spec=SpectrumSpec(slope_db_per_octave=-3.0),
+                                     duration_str='30 sec', seed=1)
+        rng = np.random.default_rng(0)
+        for _ in range(30):
+            e.update_lufs_measurement(rng.standard_normal((e.chunk_samples, 2)) * 0.1)
+        win = e.lufs_state['momentary_window_samples']
+        hop = e.lufs_state['hop_samples']
+        expected = (30 * e.chunk_samples - win) // hop + 1
+        self.assertEqual(len(e.lufs_state['ungated_powers']), expected)
+
+    def test_non_48k_sample_rate_raises(self):
+        from app import BabyNoiseEngineOptimized
+        for sr in (44100, 88200, 96000, 192000):
+            with self.assertRaises(ValueError, msg=f'sr {sr}'):
+                BabyNoiseEngineOptimized(noise_type='pink', duration_str='15 sec',
+                                         sample_rate=sr)
 
 
 class TestMatchParsing(unittest.TestCase):

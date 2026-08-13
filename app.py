@@ -249,7 +249,9 @@ class BabyNoiseEngineOptimized:
     """
 
     # Class constants
-    SUPPORTED_SAMPLE_RATES = [44100, 48000, 88200, 96000, 192000]
+    # 48 kHz only: the BS.1770 K-weighting biquads are 48 kHz constants, and
+    # production renders are 48 kHz; admitting other rates would meter wrong.
+    SUPPORTED_SAMPLE_RATES = [48000]
     SUPPORTED_BIT_DEPTHS = [16, 24]  # FLAC max is 24-bit
     SUPPORTED_NOISE_TYPES = ['white', 'pink', 'brown']
     MAX_DURATION_HOURS = 12  # Safety limit
@@ -257,6 +259,11 @@ class BabyNoiseEngineOptimized:
     # Optimized chunk size for processing (1 second of audio)
     # This balances memory usage with processing efficiency
     CHUNK_DURATION = 1.0  # seconds
+
+    # Fade-in/out duration at the file boundaries, and the minimum render
+    # duration (2 x fade + margin) that keeps the fades meaningful.
+    FADE_SECONDS = 5.0
+    MIN_DURATION_SECONDS = 15.0
 
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
                  peak_limit_dbfs=-1.0, target_lufs=None, stereo_width=None, seed=None,
@@ -275,6 +282,10 @@ class BabyNoiseEngineOptimized:
 
         self.noise_type = noise_type.lower()
         self.duration_seconds = self._parse_duration(duration_str)
+        if self.duration_seconds < self.MIN_DURATION_SECONDS:
+            raise ValueError(
+                f"Duration must be at least {self.MIN_DURATION_SECONDS:g} seconds "
+                f"(2 x {self.FADE_SECONDS:g} s fades plus margin); got {duration_str!r}")
         self.sample_rate = sample_rate
         self.bit_depth = bit_depth
         self.channels = 2  # Stereo
@@ -491,7 +502,10 @@ class BabyNoiseEngineOptimized:
         """Initialize or reset LUFS measurement state"""
         momentary_window_samples = int(0.4 * self.sample_rate)
         hop_samples = int(0.1 * self.sample_rate)
-        lufs_buffer_size = momentary_window_samples * 3
+        # The ring must hold a full 400 ms window PLUS the largest chunk that
+        # can arrive before windows are drained; anything smaller silently
+        # discards unmeasured hops (v3 dropped one 100 ms hop per 1 s chunk).
+        lufs_buffer_size = momentary_window_samples + self.chunk_samples
 
         self.lufs_state = {
             'k_weighted_power': [],
@@ -664,20 +678,27 @@ class BabyNoiseEngineOptimized:
         final_mean = np.mean(gated_powers)
         return -0.691 + 10 * np.log10(final_mean)
 
-    def _apply_fades(self, chunk: np.ndarray, chunk_idx: int, total_chunks: int) -> np.ndarray:
+    def _apply_fades(self, chunk: np.ndarray, chunk_start: int) -> np.ndarray:
         """Apply 5-second squared fade-in/out at file boundaries to prevent clicks.
 
-        Applied in BOTH passes so the pass-1 loudness measurement matches the
-        final output (matters for short durations)."""
-        if chunk_idx == 0:
-            fade_samples = min(int(5 * self.sample_rate), len(chunk))
-            fade_in = np.linspace(0, 1, fade_samples) ** 2
-            chunk[:fade_samples] *= fade_in[:, np.newaxis]
+        The ramps are a function of GLOBAL sample position (first and last
+        FADE_SECONDS of total_samples), so they span chunk boundaries and are
+        identical in both passes - keeping the pass-1 loudness measurement
+        consistent with the final output."""
+        n = len(chunk)
+        fade_n = int(self.FADE_SECONDS * self.sample_rate)
+        chunk_end = chunk_start + n
 
-        if chunk_idx == total_chunks - 1:
-            fade_samples = min(int(5 * self.sample_rate), len(chunk))
-            fade_out = np.linspace(1, 0, fade_samples) ** 2
-            chunk[-fade_samples:] *= fade_out[:, np.newaxis]
+        if chunk_start < fade_n:  # fade-in over [0, fade_n)
+            i1 = min(chunk_end, fade_n)
+            ramp = (np.arange(chunk_start, i1) / fade_n) ** 2
+            chunk[:i1 - chunk_start] *= ramp[:, np.newaxis]
+
+        fade_out_start = self.total_samples - fade_n
+        if chunk_end > fade_out_start:  # fade-out over [total - fade_n, total)
+            i0 = max(chunk_start, fade_out_start)
+            ramp = ((self.total_samples - np.arange(i0, chunk_end)) / fade_n) ** 2
+            chunk[i0 - chunk_start:] *= ramp[:, np.newaxis]
 
         return chunk
 
@@ -728,7 +749,7 @@ class BabyNoiseEngineOptimized:
             chunk_size = chunk_end - chunk_start
 
             chunk = self._generate_noise_chunk(chunk_size)
-            chunk = self._apply_fades(chunk, chunk_idx, total_chunks)
+            chunk = self._apply_fades(chunk, chunk_start)
             chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
 
             # Track peak for gain limiting
@@ -776,7 +797,7 @@ class BabyNoiseEngineOptimized:
                 chunk_size = chunk_end - chunk_start
 
                 chunk = self._generate_noise_chunk(chunk_size)
-                chunk = self._apply_fades(chunk, chunk_idx, total_chunks)
+                chunk = self._apply_fades(chunk, chunk_start)
                 chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
                 chunk = chunk * gain_linear
 

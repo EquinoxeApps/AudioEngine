@@ -79,8 +79,9 @@ First match wins: `match_target` > `preset` > `spec` > noise-family alias.
 4. True-peak lookahead limiter (4x oversampled, -1 dBTP ceiling, soft knee)
 5. 5-second squared fades
 
-Output is stationary by construction. 48 kHz / 24-bit stereo FLAC, 1 min -
-12 h. Same parameters + same seed = bit-identical file.
+Output is stationary by construction. 48 kHz (only - the K-weighting
+constants are 48 kHz) / 24-bit stereo FLAC, 15 s - 12 h (minimum = 2 x the
+5 s fades + margin). Same parameters + same seed = bit-identical file.
 
 ### Stereo correlation
 
