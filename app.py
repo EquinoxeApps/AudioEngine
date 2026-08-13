@@ -21,7 +21,8 @@ import os
 from datetime import datetime
 
 from spectrum import (SpectrumSpec, SpectralProcessor, curve_fingerprint,
-                      load_corrections, apply_stored_correction)
+                      load_corrections, apply_stored_correction,
+                      THIRD_OCTAVE_CENTERS)
 
 CORRECTIONS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'corrections.json')
 
@@ -32,6 +33,14 @@ NOISE_PRESET_ALIASES = {
     'pink': 'pink_textbook',
     'brown': 'brown_standard',
 }
+
+
+def _spec_target_bands(spec, sample_rate):
+    """Expected 1/3-octave band levels for a SpectrumSpec: the PSD response
+    plus the band-bandwidth tilt (relative, 0 dB-anchored at 1 kHz)."""
+    centers = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
+    levels = spec.gain_db(centers, sample_rate) + 10.0 * np.log10(centers / 1000.0)
+    return list(zip(centers.tolist(), levels.tolist()))
 
 
 def stable_seed(s: str) -> int:
@@ -285,6 +294,9 @@ class BabyNoiseEngineOptimized:
         lufs_default = -14.0
         corr = correlation
         corr_bands = correlation_bands
+        render_lufs_offset = 0.0
+        expected_bands = None
+        slope_target = None
 
         if match_target is None and preset is None and spec is None:
             # Bare noise family: alias to its preset and render in preset mode
@@ -301,6 +313,8 @@ class BabyNoiseEngineOptimized:
             if corr_bands is None:
                 corr_bands = match_target.correlation_bands
             self.match_name = match_target.name
+            expected_bands = match_target.source_bands
+            slope_target = match_target.slope
         elif preset is not None:
             from presets import PRESETS, preset_gain_fn
             if preset not in PRESETS:
@@ -312,31 +326,58 @@ class BabyNoiseEngineOptimized:
             # The noise family follows the preset (metadata, filenames)
             self.noise_type = preset.split('_')[0]
             # render_lufs_offset compensates the analyzer-vs-engine meter bias
-            # seen on extreme sub-heavy content (the gate checks 'lufs').
+            # seen on extreme sub-heavy content; it composes into the render
+            # target only, never into the analyzer-facing gate value.
+            render_lufs_offset = p.get('render_lufs_offset', 0.0)
             if self.vary > 0:
                 # Seeded variation: sample_variation composes the stored
                 # correction FIRST, then the perturbation; varied curves get
                 # no stored corrections of their own (skipped below).
-                from variation import sample_variation
-                gain_fn, v_lufs, v_corr, v_corr_bands, _ = \
+                from variation import sample_variation, predict_fitted_slope
+                gain_fn, v_lufs, v_corr, v_corr_bands, expected_bands = \
                     sample_variation(preset, self.base_seed, self.vary)
-                lufs_default = v_lufs + p.get('render_lufs_offset', 0.0)
+                lufs_default = v_lufs
                 if corr is None:
                     corr = v_corr
                 if corr_bands is None:
                     corr_bands = v_corr_bands
+                # The slope gate checks the predicted analyzer fit of the
+                # sampled curve (no stored correction is composed in vary mode).
+                slope_target = predict_fitted_slope(gain_fn)
             else:
                 gain_fn = preset_gain_fn(p)
-                lufs_default = p['lufs'] + p.get('render_lufs_offset', 0.0)
+                lufs_default = p['lufs']
                 if corr is None:
                     corr = p.get('correlation', 0.0)
                 if corr_bands is None:
                     corr_bands = p.get('correlation_bands')
+                # Presets are tuned so the *render* measures this slope, so
+                # the slope check is always enforced for presets.
+                slope_target = p.get('measured_slope')
+                if 'bands' in p:
+                    # Band-curve preset: the source measurement is the target,
+                    # exactly as in match mode.
+                    expected_bands = [(float(c), float(l)) for c, l in p['bands']]
+                else:
+                    expected_bands = _spec_target_bands(p['spec'], self.sample_rate)
         else:  # spec
             self.mode = 'spec'
             gain_fn = spec.gain_db
             if corr is None:
                 corr = 0.0
+            expected_bands = _spec_target_bands(spec, self.sample_rate)
+            # For raw spec mode, the fitted-slope check is only meaningful
+            # for a clean power law
+            if spec.lowpass_knee_hz is None and not spec.band_boosts:
+                slope_target = spec.slope_db_per_octave
+
+        # An explicit broadband correlation overrides any per-band structure
+        # coming from the preset / match target / variation - SpectralProcessor
+        # ignores the broadband value whenever per-band values exist, so the
+        # bands must be cleared for the override to take effect (the legacy
+        # stereo_width path below shows the same semantics).
+        if correlation is not None and correlation_bands is None:
+            corr_bands = None
 
         # Explicit legacy stereo_width overrides everything (warn-but-work)
         if stereo_width is not None:
@@ -349,7 +390,12 @@ class BabyNoiseEngineOptimized:
         self.correlation = corr if corr is not None else 0.0
         self.correlation_bands = corr_bands
 
-        self.target_lufs = target_lufs if target_lufs is not None else lufs_default
+        # Every user-requested LUFS (--lufs / API target_lufs) is
+        # analyzer-facing: the engine renders at (requested + render_lufs_offset)
+        # and verification gates the requested value. One composition point.
+        self.render_lufs_offset = render_lufs_offset
+        self.target_lufs_analyzer = target_lufs if target_lufs is not None else lufs_default
+        self.target_lufs = self.target_lufs_analyzer + render_lufs_offset
 
         # Apply a stored closed-loop correction for this exact curve, if present.
         # Varied curves skip this: sample_variation already composed the base
@@ -361,6 +407,17 @@ class BabyNoiseEngineOptimized:
             gain_fn, self.curve_fingerprint, had_correction = apply_stored_correction(gain_fn, store)
             if had_correction:
                 print(f"Applying stored spectral correction {self.curve_fingerprint}")
+
+        # The analyzer-facing expectation for this exact configuration,
+        # resolved once here; match.py's verifier reads it instead of
+        # re-deriving targets per mode.
+        self.analysis_target = {
+            'bands': expected_bands,
+            'lufs': self.target_lufs_analyzer,
+            'correlation': self.correlation,
+            'correlation_bands': self.correlation_bands,
+            'slope': slope_target,
+        }
 
         # --- Basic sizing ---------------------------------------------------
         self.total_samples = int(self.duration_seconds * self.sample_rate)
@@ -396,7 +453,9 @@ class BabyNoiseEngineOptimized:
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
         print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (true-peak, 4x oversampled)")
-        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS"
+        lufs_note = (f" (analyzer-facing {self.target_lufs_analyzer:.1f})"
+                     if self.render_lufs_offset else "")
+        print(f"Mode: {self.mode}, target {self.target_lufs:.1f} LUFS{lufs_note}"
               + (f", vary {self.vary:.2f}" if self.vary > 0 else ""))
         if self.correlation_bands is not None:
             lo, mid, hi = self.correlation_bands
@@ -763,7 +822,9 @@ class BabyNoiseEngineOptimized:
         except Exception as e:
             print(f"Warning: Could not embed metadata: {e}")
 
-        print(f"\nTarget LUFS: {self.target_lufs:.1f}")
+        print(f"\nTarget LUFS: {self.target_lufs:.1f}"
+              + (f" (analyzer-facing {self.target_lufs_analyzer:.1f})"
+                 if self.render_lufs_offset else ""))
         print(f"Audio saved: {output_path}")
         report_progress("Complete", 100)
 
@@ -845,6 +906,10 @@ def _build_arg_parser():
     p.add_argument('--save-preset', default=None, metavar='ID',
                    help='with --match: snapshot the match target as a custom '
                         'band-curve preset (presets_custom.json) and exit')
+    p.add_argument('--family', default=None, choices=['white', 'pink', 'brown'],
+                   help='with --save-preset: explicit variation family '
+                        '(default: the id prefix if it names a family, else '
+                        'inferred from the target slope)')
     # Verification
     p.add_argument('--verify', action='store_true',
                    help='closed-loop check: render 300 s, analyze, report vs target, '
@@ -900,9 +965,16 @@ if __name__ == "__main__":
         noise_type = args.noise or 'white'
         if args.save_preset:
             from presets import save_custom_preset, preset_entry_from_match
-            save_custom_preset(args.save_preset, preset_entry_from_match(target))
-            print(f"Saved custom preset {args.save_preset!r} (from {target.name}) "
-                  "to presets_custom.json")
+            from envelopes import FAMILY_ENVELOPES
+            family = args.family
+            if family is None:
+                prefix = args.save_preset.split('_')[0]
+                if prefix in FAMILY_ENVELOPES:
+                    family = prefix
+            entry = preset_entry_from_match(target, family=family)
+            save_custom_preset(args.save_preset, entry)
+            print(f"Saved custom preset {args.save_preset!r} (from {target.name}, "
+                  f"family {entry['family']}) to presets_custom.json")
             raise SystemExit(0)
     elif args.preset:
         engine_kwargs['preset'] = args.preset

@@ -317,14 +317,43 @@ def save_custom_preset(preset_id, entry, path=_CUSTOM_PATH):
         json.dump(store, fh, indent=1)
 
 
-def preset_entry_from_match(target, description=None):
-    """Build a band-curve preset entry from a match.MatchTarget."""
+def infer_family(slope):
+    """Best-fit variation family for a measured slope, from the family
+    envelopes (envelopes.py): the envelope containing the slope; on overlap,
+    the one whose midpoint is nearest; if none contains it, the nearest edge.
+    """
+    from envelopes import FAMILY_ENVELOPES
+    containing = [f for f, e in FAMILY_ENVELOPES.items()
+                  if e['slope'][0] <= slope <= e['slope'][1]]
+    if len(containing) == 1:
+        return containing[0]
+    if containing:
+        return min(containing, key=lambda f: abs(
+            slope - sum(FAMILY_ENVELOPES[f]['slope']) / 2.0))
+    return min(FAMILY_ENVELOPES, key=lambda f: min(
+        abs(slope - b) for b in FAMILY_ENVELOPES[f]['slope']))
+
+
+def preset_entry_from_match(target, description=None, family=None):
+    """Build a band-curve preset entry from a match.MatchTarget.
+
+    family: explicit variation family (white/pink/brown) used by --vary;
+    inferred from the target's fitted slope vs the family envelopes when
+    omitted.
+    """
+    from envelopes import FAMILY_ENVELOPES
     lufs, note = clamp_preset_lufs(target.lufs)
     desc = description or f'Snapshot of {target.name}'
     if note:
         desc += f' ({note})'
+    if family is None:
+        family = infer_family(target.slope)
+    if family not in FAMILY_ENVELOPES:
+        raise ValueError(f"Unknown family {family!r}; expected one of "
+                         f"{', '.join(sorted(FAMILY_ENVELOPES))}")
     return {
         'bands': [[float(c), float(l)] for c, l in target.source_bands],
+        'family': family,
         'lufs': lufs,
         'correlation': float(target.correlation),
         'correlation_bands': [float(x) for x in target.correlation_bands],

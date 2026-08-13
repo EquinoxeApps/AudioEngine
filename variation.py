@@ -176,7 +176,14 @@ def sample_variation(preset_id, seed, vary):
     if preset_id not in PRESETS:
         raise ValueError(f"Unknown preset: {preset_id}")
     p = PRESETS[preset_id]
-    family = preset_id.split('_')[0]
+    # Variation family: the explicit field saved by --save-preset wins, then
+    # the id prefix; anything else is a clean, actionable error (never a
+    # bare KeyError).
+    family = p.get('family') or preset_id.split('_')[0]
+    if family not in FAMILY_ENVELOPES:
+        raise ValueError(
+            f"preset {preset_id!r} has no family; re-save with --family or "
+            "rename with a white_/pink_/brown_ prefix")
     env = FAMILY_ENVELOPES[family]
 
     # Base target: preset curve with its stored correction applied FIRST.
@@ -213,10 +220,10 @@ def sample_variation(preset_id, seed, vary):
     if 'bands' in p:
         src_levels = {float(c): float(l) for c, l in p['bands']}
         cap_centers = [float(c) for c, l in p['bands'] if float(l) <= FLOOR_DB]
+    cap_set = set(cap_centers)
     ceiling_fn = None
     if cap_centers:
         all_centers = sorted(src_levels)
-        cap_set = set(cap_centers)
         ceiling_fn = cap_ceiling_fn(
             all_centers, base_fn(np.array(all_centers)),
             [c in cap_set for c in all_centers])
@@ -247,7 +254,13 @@ def sample_variation(preset_id, seed, vary):
     def curve_fn(freqs):
         return shaped(freqs, tilt=tilt)
 
-    lufs = min(max(p['lufs'] + lufs_delta, env['lufs'][0]), env['lufs'][1])
+    # The envelope clamp never moves the preset's own base value: it widens
+    # to include the base, so lufs(vary=0) is exact and perturbation explores
+    # from the base instead of jumping to the envelope edge (below-floor
+    # presets like brown_analog / pink_cradle sit under the mined floor).
+    lufs_lo = min(env['lufs'][0], p['lufs'])
+    lufs_hi = max(env['lufs'][1], p['lufs'])
+    lufs = min(max(p['lufs'] + lufs_delta, lufs_lo), lufs_hi)
     base_bands = p.get('correlation_bands')
     if base_bands is not None:
         corr_bands = tuple(min(max(float(b) + float(d), -1.0), 1.0)
@@ -268,12 +281,18 @@ def sample_variation(preset_id, seed, vary):
     if 'bands' in p:
         # Absolute source scale (keeps floor-cap semantics identical to the
         # base preset's verification): source level + perturbation delta,
-        # except capped bands, which stay at the source ceiling.
+        # except capped bands, which stay at the source ceiling. Canonical
+        # centers missing from a partial custom band list are interpolated
+        # from the source levels (log-f/dB) - the same interpolation
+        # curve_from_bands renders with - so partial lists work everywhere.
+        src_c = np.array(sorted(src_levels))
+        src_l = np.array([src_levels[c] for c in src_c])
+        base_levels = np.interp(np.log10(centers), np.log10(src_c), src_l)
         delta = curve_fn(centers) - base_fn(centers)
-        levels = np.array([src_levels[float(c)] for c in centers]) + delta
+        levels = base_levels + delta
         for i, c in enumerate(centers):
-            if float(c) in set(cap_centers):
-                levels[i] = src_levels[float(c)]
+            if float(c) in cap_set:
+                levels[i] = base_levels[i]
     else:
         levels = curve_fn(centers) + 10.0 * np.log10(centers / 1000.0)
     expected_bands = list(zip(centers.tolist(), levels.tolist()))

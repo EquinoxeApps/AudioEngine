@@ -635,6 +635,180 @@ class TestVariation(unittest.TestCase):
                                      duration_str='2 sec', vary=0.5)
 
 
+class TestCorrelationOverrideSemantics(unittest.TestCase):
+    """F3: an explicit correlation override clears per-band structure."""
+
+    def test_explicit_correlation_clears_bands(self):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='2 sec',
+                                     correlation=1.0, seed=5)
+        self.assertIsNone(e.correlation_bands)
+        self.assertEqual(e.correlation, 1.0)
+        # SpectralProcessor receives broadband 1.0, no bands
+        self.assertFalse(e.spectral_processor._per_band)
+        self.assertEqual(e.spectral_processor.rhos, [1.0, 1.0, 1.0])
+        # and the verifier gates the effective targets
+        self.assertIsNone(e.analysis_target['correlation_bands'])
+        self.assertEqual(e.analysis_target['correlation'], 1.0)
+
+    def test_explicit_bands_beat_broadband(self):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='2 sec',
+                                     correlation=0.5,
+                                     correlation_bands=(0.1, 0.2, 0.3), seed=5)
+        self.assertEqual(tuple(e.correlation_bands), (0.1, 0.2, 0.3))
+
+    def test_rendered_mono_and_wide_override(self):
+        import soundfile as sf
+        from app import BabyNoiseEngineOptimized
+        with tempfile.TemporaryDirectory() as td:
+            e = BabyNoiseEngineOptimized(preset='pink_classic_deep',
+                                         duration_str='10 sec',
+                                         correlation=1.0, seed=5)
+            p = os.path.join(td, 'm.flac')
+            e.generate_and_save_optimized(p)
+            x, _ = sf.read(p)
+            np.testing.assert_allclose(x[:, 0], x[:, 1], atol=1e-4)
+            e = BabyNoiseEngineOptimized(preset='pink_classic_deep',
+                                         duration_str='10 sec',
+                                         correlation=0.0, seed=5)
+            p = os.path.join(td, 'w.flac')
+            e.generate_and_save_optimized(p)
+            x, _ = sf.read(p)
+            rho = np.corrcoef(x[:, 0], x[:, 1])[0, 1]
+            self.assertAlmostEqual(rho, 0.0, delta=0.1)
+
+    def test_expectations_follow_overrides(self):
+        from app import BabyNoiseEngineOptimized
+        from match import _expectations, target_from_result
+        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='2 sec',
+                                     correlation=1.0, seed=5)
+        _, lufs, corr, cb, _, _ = _expectations(e, {'preset': 'pink_classic_deep'})
+        self.assertEqual((corr, cb), (1.0, (1.0, 1.0, 1.0)))
+        self.assertEqual(lufs, -17.01)
+        # match mode: an honored override must not fail verification anymore
+        result = {
+            'file': 'm.mp3',
+            'loudness': {'lufs_integrated': -14.0},
+            'stereo_correlation': {'broadband': 0.5, 'low': 0.6, 'mid': 0.5, 'high': 0.4},
+            'spectral': {'slope_db_per_octave': -6.0},
+            'third_octave_bands': [{'center_hz': c, 'level_dbfs': -40.0}
+                                   for c in THIRD_OCTAVE_CENTERS],
+        }
+        e = BabyNoiseEngineOptimized(match_target=target_from_result(result),
+                                     duration_str='2 sec', correlation=0.9, seed=1)
+        _, _, corr, cb, slope, _ = _expectations(e, {})
+        self.assertEqual((corr, cb), (0.9, (0.9, 0.9, 0.9)))
+        self.assertEqual(slope, -6.0)
+
+
+class TestLufsOffsetComposition(unittest.TestCase):
+    """F6: every user-requested LUFS is analyzer-facing; render_lufs_offset
+    composes into the render target only."""
+
+    def test_lufs_override_is_analyzer_facing(self):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='2 sec',
+                                     target_lufs=-18.0, seed=5)
+        self.assertEqual(e.analysis_target['lufs'], -18.0)   # gate value
+        self.assertAlmostEqual(e.target_lufs, -18.0 + 0.7)   # render value
+
+    def test_default_lufs_carries_offset(self):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='2 sec', seed=5)
+        self.assertEqual(e.analysis_target['lufs'], -21.7)
+        self.assertAlmostEqual(e.target_lufs, -21.0)
+
+    def test_offset_free_presets_unchanged(self):
+        from app import BabyNoiseEngineOptimized
+        e = BabyNoiseEngineOptimized(preset='white_dark', duration_str='2 sec',
+                                     target_lufs=-19.0, seed=5)
+        self.assertEqual(e.target_lufs, -19.0)
+        self.assertEqual(e.analysis_target['lufs'], -19.0)
+
+
+class TestVariationCustomPresets(unittest.TestCase):
+    """F4/F5: --vary on custom presets; LUFS clamp never moves the base."""
+
+    def _entry(self, bands=None, **kw):
+        bands = bands if bands is not None else [[c, -40.0] for c in THIRD_OCTAVE_CENTERS]
+        e = {'bands': bands, 'lufs': -16.0, 'correlation': 0.2,
+             'correlation_bands': [0.2, 0.2, 0.2], 'measured_slope': -6.0,
+             'description': 'unit test'}
+        e.update(kw)
+        return e
+
+    def test_missing_family_clean_error(self):
+        from unittest import mock
+        from variation import sample_variation
+        with mock.patch.dict('presets.PRESETS', {'ocean': self._entry()}):
+            with self.assertRaises(ValueError) as ctx:
+                sample_variation('ocean', 1, 0.5)
+        self.assertIn("no family", str(ctx.exception))
+        self.assertIn("--family", str(ctx.exception))
+
+    def test_stored_family_used(self):
+        from unittest import mock
+        from variation import sample_variation
+        with mock.patch.dict('presets.PRESETS', {'ocean': self._entry(family='brown')}):
+            _, _, _, _, bands = sample_variation('ocean', 1, 0.5)
+            self.assertEqual(len(bands), 31)
+
+    def test_family_inference_and_override(self):
+        from presets import preset_entry_from_match
+        from match import target_from_result
+        result = {
+            'file': 'x.mp3',
+            'loudness': {'lufs_integrated': -14.0},
+            'stereo_correlation': {'broadband': 0.5, 'low': 0.5, 'mid': 0.5, 'high': 0.5},
+            'spectral': {'slope_db_per_octave': -6.0},
+            'third_octave_bands': [{'center_hz': c, 'level_dbfs': -40.0}
+                                   for c in THIRD_OCTAVE_CENTERS],
+        }
+        target = target_from_result(result)
+        entry = preset_entry_from_match(target)
+        self.assertIn(entry['family'], ('white', 'pink', 'brown'))
+        entry = preset_entry_from_match(target, family='brown')
+        self.assertEqual(entry['family'], 'brown')
+        with self.assertRaises(ValueError):
+            preset_entry_from_match(target, family='dubstep')
+
+    def test_partial_band_list_renders_and_varies(self):
+        from unittest import mock
+        from variation import sample_variation
+        from app import BabyNoiseEngineOptimized
+        bands = [[c, -40.0] for c in THIRD_OCTAVE_CENTERS[:29]]  # 29 of 31
+        entry = self._entry(bands=bands, family='pink')
+        with mock.patch.dict('presets.PRESETS', {'partial_test': entry}):
+            _, _, _, _, exp = sample_variation('partial_test', 3, 0.5)
+            self.assertEqual(len(exp), 31)  # missing centers interpolated
+            with tempfile.TemporaryDirectory() as td:
+                e = BabyNoiseEngineOptimized(preset='partial_test',
+                                             duration_str='2 sec', seed=3)
+                e.generate_and_save_optimized(os.path.join(td, 'p.flac'))
+                e = BabyNoiseEngineOptimized(preset='partial_test',
+                                             duration_str='2 sec', seed=3, vary=0.5)
+                e.generate_and_save_optimized(os.path.join(td, 'pv.flac'))
+
+    def test_lufs_clamp_never_moves_base(self):
+        """F5: below-floor presets keep their base LUFS at any vary > 0."""
+        from variation import sample_variation
+        for pid, base in (('brown_analog', -21.7), ('pink_cradle', -21.09)):
+            for seed in range(10):
+                _, lufs, *_ = sample_variation(pid, seed, 0.01)
+                self.assertAlmostEqual(lufs, base, delta=0.1, msg=f'{pid} seed {seed}')
+
+    def test_vary_to_zero_continuity(self):
+        """F5: lufs/corr at vary=epsilon approach vary=0 for every preset."""
+        from presets import PRESETS
+        from variation import sample_variation
+        for pid in PRESETS:
+            _, l0, c0, _, _ = sample_variation(pid, 7, 0.0)
+            _, le, ce, _, _ = sample_variation(pid, 7, 1e-4)
+            self.assertAlmostEqual(le, l0, delta=0.02, msg=pid)
+            self.assertAlmostEqual(ce, c0, delta=0.02, msg=pid)
+
+
 class TestMatchParsing(unittest.TestCase):
     def _write(self, obj):
         fd, path = tempfile.mkstemp(suffix='.json')
