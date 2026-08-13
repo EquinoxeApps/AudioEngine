@@ -23,9 +23,10 @@ AudioEngine/
 ├── variation.py        # Seeded spectral variation (--vary): sample_variation
 ├── envelopes.py        # Generated per-family variation envelopes (mine_presets.py)
 ├── mine_presets.py     # Dev tool: cluster corpus into masters, emit band-curve presets
-├── fit_presets.py      # Dev tool: grid-fit preset params to cluster medians
+├── tune_presets.py     # Dev tool: refine preset params with the analyzer in the loop
 ├── verify.py           # `python verify.py ...` == `python app.py --verify ...`
 ├── final_verification.py  # Full verification suite, writes report/
+├── vary_acceptance_run.py # --vary acceptance run (9/9 closed loop + distinctness)
 ├── test_engine.py      # unittest suite
 ├── corrections.json    # Stored closed-loop spectral corrections
 ├── web_app.py          # Flask web application
@@ -96,9 +97,8 @@ constants are 48 kHz) / 24-bit stereo FLAC, 15 s - 12 h (minimum = 2 x the
 ## Presets
 
 Derived from 32 analyzed top-performing YouTube noise videos:
-`fit_presets.py` grid-fits cluster median band profiles for starting
-parameters, then `tune_presets.py` refines them with the analyzer in the
-loop so each preset measures like its cluster; `mine_presets.py` adds one
+`tune_presets.py` refines parametric starting points with the analyzer in
+the loop so each preset measures like its cluster; `mine_presets.py` adds one
 band-curve preset per additional distinct master in the corpus. Nominal
 spec slopes are steeper than measured where a plateau dilutes the
 analyzer's fit range; "measures" is the analyzer-fitted slope of the render.
@@ -180,9 +180,10 @@ products, each inside the envelope of what succeeds in the corpus.
   2-3 log-frequency Gaussian ripples ≤ ±1.5 dB (Q 0.7-1.2, 60 Hz-6 kHz);
   LUFS ±1.5 (clamped to the family envelope, itself inside [-21, -12.5]);
   per-band ρ ±0.15 (per-band structure preserved, [-1, 1]); broadband ρ is
-  not sampled - it is derived from the per-band targets by energy weighting
-  (the analyzer's measured broadband is the energy-weighted mean of the
-  per-band correlations).
+  derived from the per-band targets by energy weighting when per-band
+  structure exists, and sampled independently otherwise (the analyzer's
+  measured broadband is the energy-weighted mean of the per-band
+  correlations).
 - Family envelope (generated `envelopes.py`, from `mine_presets.py
   --emit-envelopes`): the tilt is clamped so the predicted fitted slope of
   the sampled curve never leaves its family's corpus slope bounds, even at

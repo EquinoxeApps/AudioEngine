@@ -7,7 +7,7 @@ options), runs the noise-analysis tool on it, prints the measured-vs-target
 table, and applies a stored spectral correction pass if needed.
 
 Examples:
-    python verify.py --noise pink --adult
+    python verify.py --noise pink
     python verify.py --preset pink_deep
     python verify.py --match C:\\path\\to\\analysis.json --match-index 3
 """

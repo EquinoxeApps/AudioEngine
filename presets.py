@@ -2,12 +2,11 @@
 """
 Named preset library, derived from the competitor measurement clusters.
 
-Two-stage fitting: fit_presets.py grid-fits cluster median band profiles for
-starting parameters; tune_presets.py then refines them with the analyzer in
-the loop so each preset *measures* like its cluster (fitted slope, centroid),
-not just its own target curve. The nominal spec slopes below are therefore
-steeper than the measured slopes where a plateau dilutes the analyzer's fit
-range - the measured values are the product targets:
+Fitting: tune_presets.py refines parametric starting points with the
+analyzer in the loop so each preset *measures* like its cluster (fitted
+slope, centroid), not just its own target curve. The nominal spec slopes
+below are therefore steeper than the measured slopes where a plateau dilutes
+the analyzer's fit range - the measured values are the product targets:
 
   white_classic   measures ~ -1.2 dB/oct   ("White Noise Black Screen")
   white_dark      measures ~ -8.0 dB/oct   (dark-white cluster)

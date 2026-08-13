@@ -80,20 +80,29 @@ class LimiterConfig:
 class LookaheadLimiter:
     """Professional lookahead limiter with soft knee using vectorized processing"""
 
+    # Oversampling factor for true-peak detection and its resample_poly FIR
+    # kernel (precomputed once - resample_poly would re-run firwin per call)
+    OVERSAMPLE = 4
+
     def __init__(self, config: LimiterConfig):
         self.config = config
+        self._resample_window = signal.firwin(
+            2 * 10 * self.OVERSAMPLE + 1, 1.0 / self.OVERSAMPLE,
+            window=('kaiser', 5.0)).astype(np.float32)
         # State variables are initialized lazily in process() on first use
 
     def process(self, audio_chunk: np.ndarray) -> np.ndarray:
         """Process audio chunk with vectorized lookahead limiting"""
         num_samples = len(audio_chunk)
 
-        # Initialize state on first use
+        # Initialize state on first use (float32: keeps the 4x-oversampled
+        # true-peak path - the biggest array in the limiter - in float32)
         if not hasattr(self, 'lookahead_buffer'):
-            self.lookahead_buffer = np.zeros((self.config.lookahead_samples, self.config.channels))
+            self.lookahead_buffer = np.zeros((self.config.lookahead_samples, self.config.channels),
+                                             dtype=np.float32)
 
         # Combine lookahead buffer with new audio
-        combined = np.vstack([self.lookahead_buffer, audio_chunk])
+        combined = np.vstack([self.lookahead_buffer, audio_chunk.astype(np.float32)])
 
         # Extract delayed output (first num_samples from combined buffer)
         delayed_output = combined[:num_samples]
@@ -123,7 +132,8 @@ class LookaheadLimiter:
         each output sample the true peak of the lookahead window ahead of it.
         """
         # Oversample each channel 4x to reveal intersample peaks
-        oversampled = signal.resample_poly(combined_buffer, 4, 1, axis=0)
+        oversampled = signal.resample_poly(combined_buffer, self.OVERSAMPLE, 1,
+                                           axis=0, window=self._resample_window)
 
         # Take the absolute maximum across channels
         abs_signal = np.abs(oversampled).max(axis=1) if oversampled.ndim > 1 else np.abs(oversampled)
@@ -132,7 +142,7 @@ class LookaheadLimiter:
         # duration, so the window is 4x wider in samples.
         # origin parameter shifts the window to be forward-looking (true lookahead)
         # origin=-(L-1)//2 shifts window toward higher indices (future samples)
-        L = self.config.lookahead_samples * 4
+        L = self.config.lookahead_samples * self.OVERSAMPLE
         all_peaks = maximum_filter1d(abs_signal, size=L,
                                      origin=-(L - 1) // 2,
                                      mode='constant', cval=0.0)
@@ -252,7 +262,7 @@ class BabyNoiseEngineOptimized:
     # 48 kHz only: the BS.1770 K-weighting biquads are 48 kHz constants, and
     # production renders are 48 kHz; admitting other rates would meter wrong.
     SUPPORTED_SAMPLE_RATES = [48000]
-    SUPPORTED_BIT_DEPTHS = [16, 24]  # FLAC max is 24-bit
+    SUPPORTED_BIT_DEPTHS = [24]  # FLAC max is 24-bit; the 16-bit path is gone
     SUPPORTED_NOISE_TYPES = ['white', 'pink', 'brown']
     MAX_DURATION_HOURS = 12  # Safety limit
 
@@ -264,6 +274,16 @@ class BabyNoiseEngineOptimized:
     # duration (2 x fade + margin) that keeps the fades meaningful.
     FADE_SECONDS = 5.0
     MIN_DURATION_SECONDS = 15.0
+
+    # Pass-1 loudness analysis cap: the noise is stationary, so the LUFS
+    # measurement converges within minutes. Renders longer than
+    # PASS1_CAP_MIN_SECONDS analyze only the first PASS1_ANALYSIS_SECONDS and
+    # add PASS1_TAIL_MARGIN_DB of Gaussian-tail peak-growth allowance to the
+    # gain guard (the true-peak limiter covers the rest). This slightly
+    # changes the chosen gain vs measuring the full duration (v4 policy).
+    PASS1_CAP_MIN_SECONDS = 20 * 60
+    PASS1_ANALYSIS_SECONDS = 10 * 60
+    PASS1_TAIL_MARGIN_DB = 1.0
 
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
                  peak_limit_dbfs=-1.0, target_lufs=None, stereo_width=None, seed=None,
@@ -449,6 +469,11 @@ class BabyNoiseEngineOptimized:
             correlation=self.correlation,
             correlation_bands=self.correlation_bands)
 
+        # Processing block size, decoupled from the 1-second RNG draws:
+        # n_fft - (fir_len - 1) with n_fft = 4 * fir_len, so every shaper FFT
+        # runs at full utilization (~2x shaper throughput vs 1 s chunks).
+        self.block_samples = 3 * self.spectral_processor.fir_len + 1
+
         # Initialize LUFS measurement state with ring buffer (prevents O(n²) memory growth)
         self._init_lufs_state()
 
@@ -502,10 +527,10 @@ class BabyNoiseEngineOptimized:
         """Initialize or reset LUFS measurement state"""
         momentary_window_samples = int(0.4 * self.sample_rate)
         hop_samples = int(0.1 * self.sample_rate)
-        # The ring must hold a full 400 ms window PLUS the largest chunk that
+        # The ring must hold a full 400 ms window PLUS the largest block that
         # can arrive before windows are drained; anything smaller silently
         # discards unmeasured hops (v3 dropped one 100 ms hop per 1 s chunk).
-        lufs_buffer_size = momentary_window_samples + self.chunk_samples
+        lufs_buffer_size = momentary_window_samples + self.block_samples
 
         self.lufs_state = {
             'k_weighted_power': [],
@@ -519,17 +544,44 @@ class BabyNoiseEngineOptimized:
             'hop_samples': hop_samples
         }
 
-    def _generate_noise_chunk(self, chunk_size):
-        """Generate a chunk of shaped, correlation-controlled stereo noise.
-
-        Three white sources (shared bed + independent per channel) are drawn
-        per chunk, keeping the RNG stream identical regardless of mode; the
-        spectral processor handles shaping and stereo blending.
-        """
-        src = self.rng.standard_normal(size=(chunk_size, 3))
+    def _draw_source(self, n):
+        """Draw the raw 3-source noise for n samples (shared bed + one
+        independent stream per channel). The RNG stream is the v3 pattern:
+        one standard_normal((n, 3)) draw per 1-second chunk, in order."""
+        src = self.rng.standard_normal(size=(n, 3))
         src *= 0.1  # -20 dB headroom; absolute level is set by LUFS targeting
-        out = self.spectral_processor.process(src[:, 0], src[:, 1], src[:, 2])
-        return out.astype(np.float32)
+        return src
+
+    def _generate_blocks(self, n_samples):
+        """Yield (block, global_start) of shaped stereo noise.
+
+        Noise is DRAWN in the 1-second RNG pattern (the v3 stream, unchanged)
+        but SHAPED in blocks of self.block_samples, aligned to the shaper's
+        FFT (n_fft - (fir_len - 1)): ~2x FFT utilization vs 1 s chunks.
+        Overlap-save makes the shaper output sample-exact regardless of where
+        block boundaries fall, and the downstream stages (fades, meter,
+        limiter) are all streaming/position-based, so the block size is an
+        internal detail.
+        """
+        block = self.block_samples
+        buf = np.empty((block + self.chunk_samples, 3))
+        fill = drawn = emitted = 0
+        while emitted < n_samples:
+            while fill < block and drawn < n_samples:
+                n = min(self.chunk_samples, n_samples - drawn)
+                buf[fill:fill + n] = self._draw_source(n)
+                fill += n
+                drawn += n
+            m = min(fill, block)
+            if m == 0:
+                break
+            out = self.spectral_processor.process(
+                buf[:m, 0], buf[:m, 1], buf[:m, 2]).astype(np.float32)
+            fill -= m
+            if fill:
+                buf[:fill] = buf[m:m + fill]
+            yield out, emitted
+            emitted += m
 
     def reset_for_pass(self, pass_num):
         """Reset state for a new pass"""
@@ -548,15 +600,8 @@ class BabyNoiseEngineOptimized:
         # Reset lookahead limiter
         self.lookahead_limiter.reset()
 
-    def apply_processing_chain_chunk(self, audio_chunk, chunk_idx=0):
-        """Apply all post-shaping processing to a single chunk"""
-        # Update LUFS measurement state
-        self.update_lufs_measurement(audio_chunk)
-
-        return audio_chunk
-
-    def _finalize_chunk(self, chunk_cpu: np.ndarray, chunk_idx: int) -> np.ndarray:
-        """Final stage: true-peak limiting, optional 16-bit dither, clamp."""
+    def _finalize_chunk(self, chunk_cpu: np.ndarray) -> np.ndarray:
+        """Final stage: true-peak limiting, clamp."""
         chunk_cpu = np.asarray(chunk_cpu, dtype=np.float32)
 
         if chunk_cpu.ndim == 1:
@@ -566,14 +611,6 @@ class BabyNoiseEngineOptimized:
 
         # True-peak (4x oversampled) limiting AFTER gain normalization
         chunk_cpu = self.lookahead_limiter.process(chunk_cpu)
-
-        # Dither at 16-bit to decorrelate quantization distortion
-        if self.bit_depth == 16:
-            lsb = 1.0 / (2 ** (self.bit_depth - 1))
-            np_rng = np.random.default_rng((self.base_seed + 10_000 + chunk_idx) & 0x7FFFFFFF)
-            tpdf = (np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape) +
-                    np_rng.uniform(-0.5, 0.5, size=chunk_cpu.shape)) * lsb
-            chunk_cpu = chunk_cpu + tpdf.astype(np.float32)
 
         return np.clip(chunk_cpu, -1.0, 1.0)
 
@@ -740,23 +777,24 @@ class BabyNoiseEngineOptimized:
         print("Pass 1: Analyzing loudness...")
         self.reset_for_pass(1)
 
-        total_chunks = (self.total_samples + self.chunk_samples - 1) // self.chunk_samples
+        analysis_samples = self.total_samples
+        if self.duration_seconds > self.PASS1_CAP_MIN_SECONDS:
+            # Stationary noise converges in minutes; analyzing more only
+            # burns CPU (F10b). The Gaussian-tail peak growth past this point
+            # is covered by PASS1_TAIL_MARGIN_DB in the gain guard below.
+            analysis_samples = int(self.PASS1_ANALYSIS_SECONDS * self.sample_rate)
+            print(f"(long render: analyzing the first "
+                  f"{self.PASS1_ANALYSIS_SECONDS // 60} min)")
         peak_sample = 0.0
 
-        for chunk_idx in range(total_chunks):
-            chunk_start = chunk_idx * self.chunk_samples
-            chunk_end = min(chunk_start + self.chunk_samples, self.total_samples)
-            chunk_size = chunk_end - chunk_start
-
-            chunk = self._generate_noise_chunk(chunk_size)
-            chunk = self._apply_fades(chunk, chunk_start)
-            chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
-
-            # Track peak for gain limiting
-            chunk_peak = np.max(np.abs(chunk))
-            peak_sample = max(peak_sample, chunk_peak)
-
-            report_progress("Analyzing", int((chunk_idx + 1) / total_chunks * 50))
+        for block, block_start in self._generate_blocks(analysis_samples):
+            block = self._apply_fades(block, block_start)
+            # LUFS metering runs in pass 1 only - its pass-2 output is never
+            # read (F10a)
+            self.update_lufs_measurement(block)
+            peak_sample = max(peak_sample, float(np.max(np.abs(block))))
+            report_progress("Analyzing",
+                            int((block_start + len(block)) / analysis_samples * 50))
 
         # Calculate exact gain needed
         measured_lufs = self.calculate_final_lufs()
@@ -766,6 +804,10 @@ class BabyNoiseEngineOptimized:
         # Calculate maximum safe gain based on measured peak and limiter threshold
         peak_headroom_db = self.peak_limit_dbfs - (20 * np.log10(peak_sample + 1e-12))
         max_safe_gain_db = peak_headroom_db + 3.0  # Allow 3dB into limiter's range
+        if analysis_samples < self.total_samples:
+            # pass 1 saw only part of the stream: allow for Gaussian-tail
+            # peak growth over the unmeasured hours
+            max_safe_gain_db -= self.PASS1_TAIL_MARGIN_DB
 
         if gain_db > max_safe_gain_db:
             print(f"WARNING: Gain limited from {gain_db:.1f}dB to {max_safe_gain_db:.1f}dB to prevent clipping")
@@ -785,25 +827,18 @@ class BabyNoiseEngineOptimized:
         # only valid if pass 2 generates identical audio.
         self.reset_for_pass(1)
 
-        subtype_map = {16: 'PCM_16', 24: 'PCM_24'}
-        subtype = subtype_map[self.bit_depth]
+        subtype = 'PCM_24'
 
         with sf.SoundFile(output_path, 'w', samplerate=self.sample_rate,
                          channels=self.channels, subtype=subtype, format='FLAC') as f:
 
-            for chunk_idx in range(total_chunks):
-                chunk_start = chunk_idx * self.chunk_samples
-                chunk_end = min(chunk_start + self.chunk_samples, self.total_samples)
-                chunk_size = chunk_end - chunk_start
+            for block, block_start in self._generate_blocks(self.total_samples):
+                block = self._apply_fades(block, block_start)
+                block = block * gain_linear
 
-                chunk = self._generate_noise_chunk(chunk_size)
-                chunk = self._apply_fades(chunk, chunk_start)
-                chunk = self.apply_processing_chain_chunk(chunk, chunk_idx)
-                chunk = chunk * gain_linear
-
-                chunk_cpu = self._finalize_chunk(chunk, chunk_idx)
-                f.write(chunk_cpu)
-                report_progress("Generating", 50 + int((chunk_idx + 1) / total_chunks * 50))
+                f.write(self._finalize_chunk(block))
+                report_progress("Generating",
+                                50 + int((block_start + len(block)) / self.total_samples * 50))
 
             # Drain the limiter's lookahead buffer
             flush_samples = self.lookahead_limiter.get_latency_samples()
@@ -822,7 +857,7 @@ class BabyNoiseEngineOptimized:
                      else f'{self.noise_type.capitalize()} Noise')
             audio_file['TITLE'] = title
             audio_file['ALBUM'] = 'Focus & Sleep Sounds'
-            audio_file['ARTIST'] = 'Baby Noise Engine (Optimized)'
+            audio_file['ARTIST'] = 'AudioEngine'
             audio_file['DATE'] = str(datetime.now().year)
             audio_file['GENRE'] = 'Ambient'
             comment = (f'Duration: {self.duration_seconds/60:.1f} min, '
