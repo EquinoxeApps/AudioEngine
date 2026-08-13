@@ -36,6 +36,19 @@ CORR_BAND_EDGES = (250.0, 4000.0)  # low < 250 <= mid < 4000 <= high
 # ceiling ("at most this level"), never as a target to chase.
 FLOOR_DB = -90.0
 
+# Infrasonic high-pass for band-derived curves (curve_from_bands). Below the
+# lowest measured band (20 Hz) a flat-extrapolated band curve plus the
+# -3 dB/oct PSD tilt would pile inaudible energy into the sub-20 Hz region
+# (measured: >50% of total rendered power for deep-brown targets). The curve
+# therefore (a) continues its low-end slope below the lowest knot instead of
+# going flat, and (b) applies this Butterworth high-pass. The 20 Hz
+# third-octave band spans down to ~17.8 Hz: the 18 Hz corner keeps the
+# band-integrated 20 Hz loss inside the +-3 dB edge tolerance (~1 dB; the
+# closed loop re-learns any residue), while 8th order pulls the 10-17 Hz
+# region down fast (brown_depths: 51% -> ~3.5% of total power below 20 Hz).
+BAND_CURVE_HP_HZ = 18.0
+BAND_CURVE_HP_ORDER = 8
+
 _REFERENCE_HZ = 1000.0  # gain curves are anchored to 0 dB here
 
 
@@ -138,7 +151,55 @@ def _smooth_log_domain(log_f, vals_db, width_bins=5):
     return np.convolve(padded, kernel, mode='valid')
 
 
-def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ):
+def cap_ceiling_fn(knot_hz, knot_levels_db, cap_mask):
+    """Ceiling callable for floored (codec/noise-floor) bands.
+
+    knot_hz / knot_levels_db: ALL knots of the curve (ascending), caps and
+    anchors alike; cap_mask marks the floored ones. Returns
+    fn(freqs) -> ceiling dB, +inf where unconstrained.
+
+    A cap constrains only where the source is actually floored: each maximal
+    run of consecutive caps gets a ceiling that leads in from the knot just
+    before the run and back out to the knot just after it. There is NO flat
+    extrapolation past the outermost cap of a run, and no interpolation
+    across above-floor knots between runs - so spectra that recover above
+    the floor at higher frequencies are never clamped by a cap.
+    """
+    x = np.log10(np.asarray(knot_hz, dtype=np.float64))
+    y = np.asarray(knot_levels_db, dtype=np.float64)
+    caps = np.asarray(cap_mask, dtype=bool)
+    order = np.argsort(x)
+    x, y, caps = x[order], y[order], caps[order]
+
+    segments = []  # (xs, ys) per contiguous cap run, incl. lead-in/out knots
+    i = 0
+    n = len(x)
+    while i < n:
+        if not caps[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and caps[j + 1]:
+            j += 1
+        lo = i - 1 if i > 0 else i          # lead-in knot (the run itself if none)
+        hi = j + 1 if j + 1 < n else j      # lead-out knot
+        segments.append((x[lo:hi + 1], y[lo:hi + 1]))
+        i = j + 1
+
+    def ceiling(freqs):
+        xx = np.log10(np.maximum(np.asarray(freqs, dtype=np.float64), 1e-6))
+        out = np.full(xx.shape, np.inf)
+        for xs, ys in segments:
+            m = (xx >= xs[0]) & (xx <= xs[-1])
+            if m.any():
+                out[m] = np.minimum(out[m], np.interp(xx[m], xs, ys))
+        return out
+
+    return ceiling
+
+
+def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ,
+                     hp_hz=BAND_CURVE_HP_HZ, hp_order=BAND_CURVE_HP_ORDER):
     """Build a gain-curve callable from measured 1/3-octave band levels.
 
     bands: list of dicts ({"center_hz", "level_dbfs"}) or (center, level) pairs.
@@ -146,6 +207,12 @@ def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ):
     Band-integrated levels are converted to a PSD-domain response (-3 dB/oct
     bandwidth tilt removed), so a render through this curve reproduces the
     source's measured band levels. Returns fn(freqs) -> dB, 0 dB @ anchor_hz.
+
+    hp_hz / hp_order: infrasonic high-pass applied to the PSD response
+    (Butterworth magnitude), same treatment SpectrumSpec curves get via
+    SpectrumSpec.hp_hz. Below the lowest measured band the flat-extrapolated
+    band curve plus the -3 dB/oct tilt would otherwise pile energy into the
+    sub-20 Hz region. hp_hz=0 disables.
     """
     pts = []
     for b in bands:
@@ -178,23 +245,37 @@ def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ):
     # (~1/12-octave window), then evaluate by interpolation from that grid.
     grid_x = np.linspace(np.log10(5.0), np.log10(24000.0), 1200)
     grid_y = np.interp(grid_x, k_f, k_l)
+    # Low-end continuation: below the lowest knot, extend the local low-end
+    # slope of the measured bands (clamped to >= 0 dB/decade so the curve can
+    # never rise toward DC) instead of flat extrapolation - a flat shelf here
+    # becomes rising infrasonic PSD once the -3 dB/oct tilt is removed below.
+    lo_slope = max((a_l[1] - a_l[0]) / (a_f[1] - a_f[0]), 0.0)
+    below = grid_x < k_f[0]
+    grid_y[below] = k_l[0] + lo_slope * (grid_x[below] - k_f[0])
     grid_y = _smooth_log_domain(grid_x, grid_y,
                                 width_bins=max(3, int(1200 / (np.log10(24000 / 5.0) * 12))))
     if cap_knots:
         # Re-enforce the ceilings after smoothing (smoothing can overshoot).
-        # The ceiling leads in from the last knot before the first cap so it
-        # is continuous, and sits 1 dB below the cap so grid interpolation at
-        # the corner stays under it.
-        cf_list = sorted(cap_knots)
-        prev = [c for c in k_c if c < cf_list[0]]
-        cf = ([np.log10(prev[-1])] if prev else []) + [np.log10(c) for c in cf_list]
-        cl = ([knots[prev[-1]]] if prev else []) + [cap_knots[c] - 1.0 for c in cf_list]
-        ceiling = np.interp(grid_x, cf, cl, left=np.inf, right=cl[-1])
-        grid_y = np.minimum(grid_y, ceiling)
+        # Each contiguous run of caps constrains only its own region (lead-in
+        # from the knot before the run, lead-out to the knot after it) - a
+        # cap must never clamp above-floor bands, e.g. an HF region that
+        # recovers above the floor past the last capped band. Ceiling knots
+        # sit 1 dB below the cap so grid interpolation at the corner stays
+        # under it.
+        is_cap = [c in cap_knots for c in k_c]
+        ceil_levels = [l - 1.0 if cap else l for l, cap in zip(k_l, is_cap)]
+        grid_y = np.minimum(grid_y,
+                            cap_ceiling_fn(k_c, ceil_levels, is_cap)(10.0 ** grid_x))
     # Convert band-integrated levels to a PSD (per-Hz) response: third-octave
     # band power = PSD + 10*log10(bandwidth), and bandwidth ~ f, so the filter
     # response must be the band curve minus 10*log10(f) (a -3 dB/oct tilt).
     grid_y = grid_y - 10.0 * (grid_x - np.log10(anchor_hz))
+
+    # Infrasonic high-pass (see BAND_CURVE_HP_HZ): keeps the flat-extrapolated
+    # low end from translating into rising infrasonic PSD.
+    if hp_hz and hp_hz > 0:
+        grid_y = grid_y - 10.0 * np.log10(
+            1.0 + (hp_hz / (10.0 ** grid_x)) ** (2 * int(hp_order)))
 
     def fn(freqs):
         freqs = np.asarray(freqs, dtype=np.float64)
@@ -210,8 +291,9 @@ def correction_curve(centers_hz, deltas_db):
     """Build an additive correction curve from per-band error deltas.
 
     The correction is the negative of the measured error, interpolated in
-    log-f with flat extrapolation, lightly smoothed. Feed the returned
-    callable into `combine_curves`.
+    log-f (flat above the highest band, tapered to zero below the lowest -
+    there is no measurement to correct against down there), lightly smoothed.
+    Feed the returned callable into `combine_curves`.
     """
     x = np.log10(np.asarray(centers_hz, dtype=np.float64))
     corr = -np.asarray(deltas_db, dtype=np.float64)
@@ -219,6 +301,16 @@ def correction_curve(centers_hz, deltas_db):
     # Fixed internal log grid keeps smoothing independent of the caller's grid
     grid_x = np.linspace(np.log10(5.0), np.log10(24000.0), 1200)
     grid_y = np.interp(grid_x, x, corr)
+    # No measurement exists below the analyzer's lowest band: when the
+    # correction reaches down to it, taper to zero over the third-octave
+    # below instead of flat-extrapolating, so a correction cannot re-inflate
+    # the infrasonic region that curve_from_bands' high-pass removes.
+    c0 = x[0]
+    if c0 <= np.log10(20.0) + 1e-9:
+        ramp_lo = c0 - np.log10(2.0 ** (1.0 / 3.0))
+        below = grid_x < c0
+        grid_y[below] = grid_y[below] * np.clip(
+            (grid_x[below] - ramp_lo) / (c0 - ramp_lo), 0.0, 1.0)
     grid_y = _smooth_log_domain(grid_x, grid_y,
                                 width_bins=max(3, int(1200 / (np.log10(24000 / 5.0) * 24))))
 
@@ -278,6 +370,34 @@ def apply_stored_correction(gain_db_fn, store):
 
 
 # ---------------------------------------------------------------------------
+# Analyzer mirror: correlation bandpass power responses
+# ---------------------------------------------------------------------------
+
+# The analyzer's stereo_correlation bands: (20-250, 250-4000, 4000-0.95*nyq).
+ANALYZER_CORR_BAND_LO_HZ = 20.0
+
+
+def analyzer_corr_band_weights(freqs, sample_rate):
+    """Power responses |H(f)|^4 of the analyzer's correlation bandpasses.
+
+    The analyzer filters each channel with 4th-order Butterworth bandpasses
+    via sosfiltfilt (forward+backward), so the energy weighting is |H|^4,
+    not |H|^2. Shared by the shaper's correlation calibration and by
+    variation.derived_broadband_corr - do not duplicate the edges/design.
+    """
+    nyq = sample_rate / 2.0
+    lo_e, hi_e = CORR_BAND_EDGES
+    weights = []
+    for lo, hi in ((ANALYZER_CORR_BAND_LO_HZ, lo_e), (lo_e, hi_e),
+                   (hi_e, nyq * 0.95)):
+        b, a = signal.butter(4, [lo, min(hi, nyq * 0.99)], btype='band',
+                             output='ba', fs=sample_rate)
+        _, h = signal.freqz(b, a, worN=freqs, fs=sample_rate)
+        weights.append(np.abs(h) ** 4)
+    return weights
+
+
+# ---------------------------------------------------------------------------
 # Streaming spectral shaper with correlation-controlled stereo blending
 # ---------------------------------------------------------------------------
 
@@ -334,16 +454,8 @@ class SpectralProcessor:
     # per-band blend rhos until the prediction matches the targets.
 
     def _analyzer_band_weights(self, freqs):
-        """Analyzer bandpass power responses |B(f)|^2 at the given frequencies."""
-        nyq = self.sample_rate / 2
-        lo_e, hi_e = CORR_BAND_EDGES
-        weights = []
-        for lo, hi in ((20.0, lo_e), (lo_e, hi_e), (hi_e, nyq * 0.95)):
-            b, a = signal.butter(4, [lo, min(hi, nyq * 0.99)], btype='band',
-                                 output='ba', fs=self.sample_rate)
-            _, h = signal.freqz(b, a, worN=freqs, fs=self.sample_rate)
-            weights.append(np.abs(h) ** 2)
-        return weights
+        """Analyzer bandpass power responses |H(f)|^4 at the given frequencies."""
+        return analyzer_corr_band_weights(freqs, self.sample_rate)
 
     def _predicted_correlations(self):
         """Predicted (broadband, low, mid, high) correlations of the output.

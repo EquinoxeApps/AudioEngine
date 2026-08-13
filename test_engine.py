@@ -115,6 +115,117 @@ class TestCurveFromBands(unittest.TestCase):
         self.assertAlmostEqual(combined(f)[0], base(f)[0] - 2.0, places=1)
 
 
+class TestInfrasonicHighPass(unittest.TestCase):
+    """F1: band-derived curves must not pile energy below 20 Hz."""
+
+    def _sub20_fraction(self, fn):
+        # Curve-level integration at ~the shaper's FIR resolution (fs/32768)
+        f = np.arange(1.46, 24000.0, 1.46)
+        psd = 10.0 ** (fn(f) / 10.0)
+        return psd[f < 20.0].sum() / psd.sum()
+
+    def test_band_curves_highpass_infrasound(self):
+        from presets import PRESETS, preset_gain_fn
+        for pid in ('brown_depths', 'pink_classic_deep', 'brown_healing'):
+            fn = preset_gain_fn(PRESETS[pid])
+            self.assertLess(self._sub20_fraction(fn), 0.04, pid)
+
+    def test_20hz_band_preserved(self):
+        # The 20 Hz third-octave band spans down to ~17.8 Hz; the HP must not
+        # eat it (band-integrated loss well inside the +-3 dB edge tolerance).
+        from presets import PRESETS
+        fn = curve_from_bands(PRESETS['brown_depths']['bands'])
+        fn_no_hp = curve_from_bands(PRESETS['brown_depths']['bands'], hp_hz=0)
+        f0 = np.linspace(17.8, 22.4, 50)
+        self.assertLess(float(np.mean(fn_no_hp(f0) - fn(f0))), 2.0)
+
+    def test_rendered_sub20_power(self):
+        """Welch on a rendered brown_depths file: <5% of total power < 20 Hz
+        (the analyzer starts at 20 Hz and cannot see this)."""
+        import soundfile as sf
+        from app import BabyNoiseEngineOptimized
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, 'sub20.flac')
+            BabyNoiseEngineOptimized(preset='brown_depths', duration_str='30 sec',
+                                     seed=99).generate_and_save_optimized(p)
+            x, fs = sf.read(p)
+        f, psd = signal.welch(x.mean(axis=1), fs=fs, nperseg=1 << 17)
+        frac = psd[f < 20.0].sum() / psd.sum()
+        self.assertLess(frac, 0.05)
+
+
+class TestCapCeiling(unittest.TestCase):
+    """F2: codec-floor caps constrain only where the source is floored."""
+
+    def test_cap_does_not_extrapolate_past_run(self):
+        from spectrum import cap_ceiling_fn
+        knots = [6300.0, 8000.0, 10000.0, 12500.0]
+        levels = [-70.0, -91.0, -75.0, -72.0]
+        ceil = cap_ceiling_fn(knots, levels, [False, True, False, False])
+        # no constraint beyond the capped run (HF recovers above the floor)
+        self.assertTrue(np.isinf(ceil(np.array([12500.0, 20000.0]))).all())
+        # the lead-out anchor is not clamped below its own level
+        self.assertAlmostEqual(ceil(np.array([10000.0]))[0], -75.0)
+        # the cap itself is enforced at its own frequency
+        self.assertAlmostEqual(ceil(np.array([8000.0]))[0], -91.0)
+        # lead-in between the previous knot and the cap interpolates
+        v = ceil(np.array([7000.0]))[0]
+        self.assertTrue(-91.0 < v < -70.0)
+
+    def test_non_contiguous_caps_dont_clamp_between(self):
+        from spectrum import cap_ceiling_fn
+        knots = [100.0, 8000.0, 10000.0, 16000.0, 20000.0]
+        levels = [-40.0, -91.0, -75.0, -72.0, -95.0]
+        ceil = cap_ceiling_fn(knots, levels, [False, True, False, False, True])
+        # between the two cap runs the above-floor region is unconstrained
+        self.assertTrue(np.isinf(ceil(np.array([12000.0]))[0]))
+        # the anchor between the runs is not clamped below its own level
+        self.assertAlmostEqual(ceil(np.array([10000.0]))[0], -75.0)
+
+    def test_white_airy_hf_recovery(self):
+        """white_airy's HF rise above 10 kHz survives the 8 kHz floor cap."""
+        from presets import PRESETS, preset_gain_fn
+        p = PRESETS['white_airy']
+        src = {float(c): l for c, l in p['bands']}
+        fn = preset_gain_fn(p)
+        centers = np.array([10000.0, 12500.0, 16000.0, 20000.0])
+        # curve-implied band level relative to the 1 kHz band, vs source
+        got = (fn(centers) - fn(np.array([1000.0]))[0]
+               + 10.0 * np.log10(centers / 1000.0))
+        want = np.array([src[c] - src[1000.0] for c in centers])
+        np.testing.assert_allclose(got, want, atol=1.0)
+
+    def test_monotone_floored_tail_still_capped(self):
+        """Presets with genuinely floored tails keep honoring the caps."""
+        from presets import PRESETS, preset_gain_fn
+        for pid in ('brown_lounge', 'pink_mono'):
+            p = PRESETS[pid]
+            src = {float(c): l for c, l in p['bands']}
+            caps = [(c, l) for c, l in src.items() if l <= -90.0]
+            self.assertTrue(caps, pid)
+            fn = preset_gain_fn(p)
+            g1k = fn(np.array([1000.0]))[0]
+            for c, l in caps:
+                band = fn(np.array([c]))[0] - g1k + 10.0 * np.log10(c / 1000.0)
+                self.assertLessEqual(band, l - src[1000.0] + 1.6, f'{pid} {c} Hz')
+
+
+class TestAnalyzerCorrBandWeights(unittest.TestCase):
+    """F9: the analyzer mirror uses |H|^4 (sosfiltfilt) and is defined once."""
+
+    def test_fourth_power_weighting(self):
+        from spectrum import analyzer_corr_band_weights
+        f = np.logspace(np.log10(10.0), np.log10(24000.0), 8192)
+        w = analyzer_corr_band_weights(f, 48000)
+        self.assertEqual(len(w), 3)
+        mid = w[1]
+        # passband ~1 at 1 kHz
+        self.assertAlmostEqual(mid[np.argmin(abs(f - 1000.0))], 1.0, places=2)
+        # at the 250 Hz crossover |H|^2 ~ 0.5 per side, so |H|^4 ~ 0.25
+        self.assertAlmostEqual(mid[np.argmin(abs(f - 250.0))], 0.25, delta=0.05)
+        self.assertAlmostEqual(w[0][np.argmin(abs(f - 250.0))], 0.25, delta=0.05)
+
+
 class TestSpectralProcessor(unittest.TestCase):
     def test_chunk_seam_continuity(self):
         """Chunked processing is sample-identical to one-shot processing."""

@@ -316,3 +316,7 @@ numpy, scipy, soundfile, flask, mutagen (optional; metadata only). No others.
 - Seeds hashed with SHA-256 (cross-platform, PYTHONHASHSEED independent)
 - Same parameters + same seed = bit-identical output
 - The spectral shaper is pure numpy/scipy FFT math - fully deterministic
+- Render versions: `render-v3` (git tag) is the pre-fix pipeline. **v4 renders
+  differ from v3 for the same seed** (infrasonic HP on band curves, run-local
+  codec-floor caps, |H|^4 analyzer mirror, meter/fade fixes); the FLAC
+  `ENCODER` tag records the render version ("AudioEngine v4.0").

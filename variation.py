@@ -113,16 +113,13 @@ def derived_broadband_corr(curve_fn, corr_bands, sample_rate=48000):
     broadband sits near rho_low - sampling broadband independently of the
     per-band targets would gate against a physically inconsistent value.
     """
-    from scipy.signal import butter, freqz
+    from spectrum import analyzer_corr_band_weights
     nyq = sample_rate / 2.0
     f = np.logspace(np.log10(10.0), np.log10(nyq), 8192)
     psd = 10.0 ** (np.asarray(curve_fn(f), dtype=np.float64) / 10.0)
     num = den = 0.0
-    for rho, (lo, hi) in zip(corr_bands, ((20.0, 250.0), (250.0, 4000.0),
-                                          (4000.0, nyq * 0.95))):
-        b, a = butter(4, [lo, min(hi, nyq * 0.99)], btype='band', fs=sample_rate)
-        _, h = freqz(b, a, worN=f, fs=sample_rate)
-        e = float(np.sum(np.abs(h) ** 4 * psd))
+    for rho, w in zip(corr_bands, analyzer_corr_band_weights(f, sample_rate)):
+        e = float(np.sum(w * psd))
         num += e * rho
         den += e
     return num / den if den > 0 else 0.0
@@ -208,22 +205,21 @@ def sample_variation(preset_id, seed, vary):
     # FLOOR_DB are ceilings ("at most this level"), and the base curve already
     # honors them. The perturbation may push a capped region DOWN but never
     # above the base curve - otherwise a varied render would exceed the cap.
-    from spectrum import FLOOR_DB
+    # The ceiling is run-local (cap_ceiling_fn, shared with curve_from_bands):
+    # a cap never clamps above-floor regions, e.g. an HF tail that recovers
+    # past the last capped band.
+    from spectrum import FLOOR_DB, cap_ceiling_fn
     cap_centers = []
     if 'bands' in p:
         src_levels = {float(c): float(l) for c, l in p['bands']}
-        cap_centers = [c for c, l in p['bands'] if float(l) <= FLOOR_DB]
+        cap_centers = [float(c) for c, l in p['bands'] if float(l) <= FLOOR_DB]
     ceiling_fn = None
     if cap_centers:
         all_centers = sorted(src_levels)
-        prev = [c for c in all_centers if c < cap_centers[0]]
-        knot_f = np.array(([prev[-1]] if prev else []) + list(cap_centers))
-        knot_x = np.log10(knot_f)
-        knot_y = base_fn(knot_f)
-
-        def ceiling_fn(freqs):
-            x = np.log10(np.maximum(np.asarray(freqs, dtype=np.float64), 1e-6))
-            return np.interp(x, knot_x, knot_y, left=np.inf, right=knot_y[-1])
+        cap_set = set(cap_centers)
+        ceiling_fn = cap_ceiling_fn(
+            all_centers, base_fn(np.array(all_centers)),
+            [c in cap_set for c in all_centers])
 
     def shaped(freqs, tilt=0.0):
         f = np.asarray(freqs, dtype=np.float64)

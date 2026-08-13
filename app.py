@@ -755,7 +755,7 @@ class BabyNoiseEngineOptimized:
             if self.vary > 0:
                 comment += f', Vary: {self.vary:.2f}'
             audio_file['COMMENT'] = comment
-            audio_file['ENCODER'] = 'Baby Noise Engine Optimized v3.0'
+            audio_file['ENCODER'] = 'AudioEngine v4.0'
             audio_file.save()
             print("Metadata embedded successfully!")
         except ImportError:
