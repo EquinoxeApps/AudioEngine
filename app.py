@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from datetime import datetime
+import re
 
 from spectrum import (SpectrumSpec, SpectralProcessor, curve_fingerprint,
                       load_corrections, apply_stored_correction,
@@ -64,21 +64,16 @@ class LimiterConfig:
     lookahead_ms: float = 5.0  # 5ms lookahead
     attack_ms: float = 0.5  # Fast attack
     release_ms: float = 50.0  # Smooth release
-    knee_db: float = 2.0  # Soft knee width
 
     def __post_init__(self):
         self.threshold_linear = 10 ** (self.threshold_db / 20)
         self.lookahead_samples = int(self.lookahead_ms * self.sample_rate / 1000)
         self.attack_coeff = np.exp(-1 / (self.attack_ms * self.sample_rate / 1000))
         self.release_coeff = np.exp(-1 / (self.release_ms * self.sample_rate / 1000))
-        # Soft knee of full knee_db width BELOW the threshold, so the ceiling
-        # is never exceeded: above knee_end (= threshold) full limiting applies
-        self.knee_start = 10 ** ((self.threshold_db - self.knee_db) / 20)
-        self.knee_end = self.threshold_linear
 
 
 class LookaheadLimiter:
-    """Professional lookahead limiter with soft knee using vectorized processing"""
+    """Lookahead true-peak limiter using vectorized processing"""
 
     # Oversampling factor for true-peak detection and its resample_poly FIR
     # kernel (precomputed once - resample_poly would re-run firwin per call)
@@ -156,25 +151,13 @@ class LookaheadLimiter:
         return base_peaks[:num_samples]
 
     def _calculate_gain_reduction_vectorized(self, peaks: np.ndarray) -> np.ndarray:
-        """Vectorized gain reduction with soft knee"""
+        """Vectorized gain reduction: unity up to the ceiling, then exactly
+        enough reduction to land the peak on it. The curve is continuous at
+        the threshold (gain 1.0 there) and never exceeds unity; the
+        attack/release envelope does the smoothing in time."""
         gains = np.ones_like(peaks)
-
-        # Below knee - no reduction
-        below_knee = peaks <= self.config.knee_start
-
-        # Above knee - full limiting
-        above_knee = peaks >= self.config.knee_end
-        gains[above_knee] = self.config.threshold_linear / peaks[above_knee]
-
-        # In knee region - smooth transition
-        in_knee = ~below_knee & ~above_knee
-        if np.any(in_knee):
-            knee_peaks = peaks[in_knee]
-            knee_position = (knee_peaks - self.config.knee_start) / (self.config.knee_end - self.config.knee_start)
-            knee_factor = knee_position * knee_position
-            full_limiting_gain = self.config.threshold_linear / knee_peaks
-            gains[in_knee] = 1.0 + (full_limiting_gain - 1.0) * knee_factor
-
+        over = peaks > self.config.threshold_linear
+        gains[over] = self.config.threshold_linear / peaks[over]
         return gains
 
     def _apply_envelope_vectorized(self, gain_reductions: np.ndarray) -> np.ndarray:
@@ -288,7 +271,7 @@ class BabyNoiseEngineOptimized:
     def __init__(self, noise_type='white', duration_str='1 hour', sample_rate=48000, bit_depth=24,
                  peak_limit_dbfs=-1.0, target_lufs=None, stereo_width=None, seed=None,
                  spec=None, preset=None, match_target=None, correlation=None,
-                 correlation_bands=None, vary=None):
+                 correlation_bands=None, vary=None, corrections=None):
         if sample_rate not in self.SUPPORTED_SAMPLE_RATES:
             raise ValueError(f"Unsupported sample rate: {sample_rate}")
         if bit_depth not in self.SUPPORTED_BIT_DEPTHS:
@@ -311,14 +294,6 @@ class BabyNoiseEngineOptimized:
         self.channels = 2  # Stereo
         self.peak_limit_dbfs = peak_limit_dbfs
 
-        # Initialize random number generator with deterministic seed for reproducibility
-        # Uses stable SHA-256 hash instead of Python's str.__hash__() which varies per process
-        if seed is not None:
-            self.base_seed = int(seed) & 0x7FFFFFFF
-        else:
-            self.base_seed = stable_seed(f"{noise_type}|{duration_str}|{sample_rate}|{bit_depth}")
-        self.rng = np.random.default_rng(self.base_seed)
-
         # --- Resolve the spectral target and stereo correlation ------------
         # correlation: target interchannel rho in [-1, 1]. The legacy
         # stereo_width scalar maps linearly: width 0 -> rho 1, width 1 -> rho 0.
@@ -334,6 +309,28 @@ class BabyNoiseEngineOptimized:
             if self.noise_type not in self.SUPPORTED_NOISE_TYPES:
                 raise ValueError(f"Unsupported noise type: {noise_type}")
             preset = NOISE_PRESET_ALIASES[self.noise_type]
+
+        # Deterministic seed. The default hashes the resolved target (stable
+        # SHA-256, not str.__hash__), so two presets of one family do not
+        # share a noise realization when no seed is given.
+        if seed is not None:
+            self.base_seed = int(seed) & 0x7FFFFFFF
+        else:
+            if match_target is not None:
+                ident = f"match:{match_target.name}"
+            elif preset is not None:
+                ident = f"preset:{preset}"
+            else:
+                ident = f"spec:{spec!r}"
+            self.base_seed = stable_seed(
+                f"{ident}|{duration_str}|{sample_rate}|{bit_depth}")
+        self.rng = np.random.default_rng(self.base_seed)
+
+        # Closed-loop correction store: the file by default; verification
+        # passes a working copy so unconfirmed corrections never reach disk.
+        store = corrections if corrections is not None \
+            else load_corrections(CORRECTIONS_PATH)
+        correction_fp = None  # fingerprint whose stored correction is applied
 
         if match_target is not None:
             self.mode = 'match'
@@ -366,7 +363,11 @@ class BabyNoiseEngineOptimized:
                 # no stored corrections of their own (skipped below).
                 from variation import sample_variation, predict_fitted_slope
                 gain_fn, v_lufs, v_corr, v_corr_bands, expected_bands = \
-                    sample_variation(preset, self.base_seed, self.vary)
+                    sample_variation(preset, self.base_seed, self.vary,
+                                     corrections=store)
+                base_fp = curve_fingerprint(preset_gain_fn(p))
+                if base_fp in store:
+                    correction_fp = base_fp
                 lufs_default = v_lufs
                 if corr is None:
                     corr = v_corr
@@ -434,10 +435,18 @@ class BabyNoiseEngineOptimized:
         if self.vary > 0:
             self.curve_fingerprint = curve_fingerprint(gain_fn)
         else:
-            store = load_corrections(CORRECTIONS_PATH)
             gain_fn, self.curve_fingerprint, had_correction = apply_stored_correction(gain_fn, store)
             if had_correction:
+                correction_fp = self.curve_fingerprint
                 print(f"Applying stored spectral correction {self.curve_fingerprint}")
+        # Recorded in the file metadata: which calibration shaped this render
+        # (fingerprint + a short hash of its deltas), or None.
+        self.correction_tag = None
+        if correction_fp is not None:
+            deltas = '|'.join(f'{d:.4f}' for d in store[correction_fp]['deltas'])
+            self.correction_tag = (
+                f"{correction_fp}:"
+                f"{hashlib.sha256(deltas.encode('utf-8')).hexdigest()[:8]}")
 
         # The analyzer-facing expectation for this exact configuration,
         # resolved once here; match.py's verifier reads it instead of
@@ -468,6 +477,15 @@ class BabyNoiseEngineOptimized:
             self.sample_rate, gain_fn,
             correlation=self.correlation,
             correlation_bands=self.correlation_bands)
+        # What the shaper predicts the analyzer will read (broadband, low,
+        # mid, high) - differs from the targets when one is unreachable.
+        self.analysis_target['correlation_predicted'] = \
+            self.spectral_processor.predicted_correlations
+
+        # Set by the render: loudness actually reached, and a human-readable
+        # note when the true-peak guard held the gain below the target.
+        self.achieved_lufs = None
+        self.render_warning = None
 
         # Processing block size, decoupled from the 1-second RNG draws:
         # n_fft - (fir_len - 1) with n_fft = 4 * fir_len, so every shaper FFT
@@ -484,8 +502,7 @@ class BabyNoiseEngineOptimized:
             threshold_db=self.peak_limit_dbfs,
             lookahead_ms=5.0,
             attack_ms=0.5,
-            release_ms=50.0,
-            knee_db=2.0
+            release_ms=50.0
         )
         self.lookahead_limiter = LookaheadLimiter(limiter_config)
         print(f"Using lookahead limiter with {limiter_config.lookahead_ms}ms lookahead (true-peak, 4x oversampled)")
@@ -499,29 +516,39 @@ class BabyNoiseEngineOptimized:
         else:
             print(f"Correlation target: rho={self.correlation:.2f}")
 
-    def _parse_duration(self, duration_str):
-        """Parse duration string to seconds with validation"""
-        try:
-            duration_str = duration_str.lower().strip()
-            if 'hour' in duration_str:
-                hours = float(duration_str.split()[0])
-                if hours <= 0 or hours > self.MAX_DURATION_HOURS:
-                    raise ValueError(f"Duration must be between 0 and {self.MAX_DURATION_HOURS} hours")
-                return hours * 3600
-            elif 'min' in duration_str:
-                minutes = float(duration_str.split()[0])
-                if minutes <= 0 or minutes > self.MAX_DURATION_HOURS * 60:
-                    raise ValueError(f"Duration must be between 0 and {self.MAX_DURATION_HOURS * 60} minutes")
-                return minutes * 60
-            elif 'sec' in duration_str:
-                seconds = float(duration_str.split()[0])
-                if seconds <= 0 or seconds > self.MAX_DURATION_HOURS * 3600:
-                    raise ValueError(f"Duration must be between 0 and {self.MAX_DURATION_HOURS * 3600} seconds")
-                return seconds
-            else:
-                raise ValueError(f"Invalid duration format: {duration_str}")
-        except (IndexError, ValueError) as e:
-            raise ValueError(f"Invalid duration format: {duration_str}. {str(e)}")
+    _DURATION_UNITS = {'h': 3600.0, 'hr': 3600.0, 'hrs': 3600.0,
+                       'hour': 3600.0, 'hours': 3600.0,
+                       'm': 60.0, 'min': 60.0, 'mins': 60.0,
+                       'minute': 60.0, 'minutes': 60.0,
+                       's': 1.0, 'sec': 1.0, 'secs': 1.0,
+                       'second': 1.0, 'seconds': 1.0}
+    _DURATION_PART = re.compile(r'\s*(\d+(?:\.\d+)?)\s*([a-z]+)\s*')
+
+    @classmethod
+    def _parse_duration(cls, duration_str):
+        """Parse a duration string to seconds.
+
+        One or more '<number> <unit>' parts are summed ('30 mins',
+        '1.5 hours', '2 hours 30 mins', '90s'); anything left over is an
+        error, so no part of the request is silently dropped."""
+        text = str(duration_str).lower().strip()
+        total = 0.0
+        pos = 0
+        while pos < len(text):
+            m = cls._DURATION_PART.match(text, pos)
+            if not m or m.group(2) not in cls._DURATION_UNITS:
+                raise ValueError(
+                    f"Invalid duration format: {duration_str!r}. Use e.g. "
+                    "'30 mins', '2 hours', '90 sec' or '2 hours 30 mins'")
+            total += float(m.group(1)) * cls._DURATION_UNITS[m.group(2)]
+            pos = m.end()
+        if pos == 0:
+            raise ValueError(f"Invalid duration format: {duration_str!r}")
+        if total <= 0 or total > cls.MAX_DURATION_HOURS * 3600:
+            raise ValueError(
+                f"Invalid duration {duration_str!r}: must be more than 0 and "
+                f"at most {cls.MAX_DURATION_HOURS} hours")
+        return total
 
     def _init_lufs_state(self):
         """Initialize or reset LUFS measurement state"""
@@ -761,6 +788,32 @@ class BabyNoiseEngineOptimized:
         # Ensure output directory exists
         os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
 
+        # Render to a temp name and move it into place only once complete,
+        # so an interrupted render never leaves a truncated file that looks
+        # finished at the final path.
+        tmp_path = output_path + '.part'
+        try:
+            self._render_to(tmp_path, progress_callback)
+            os.replace(tmp_path, output_path)
+        except BaseException:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
+        print(f"\nTarget LUFS: {self.target_lufs:.1f}"
+              + (f" (analyzer-facing {self.target_lufs_analyzer:.1f})"
+                 if self.render_lufs_offset else ""))
+        if self.render_warning:
+            print(f"WARNING: {self.render_warning}")
+        print(f"Audio saved: {output_path}")
+        if progress_callback:
+            progress_callback("Complete", 100)
+
+    def _render_to(self, output_path, progress_callback=None):
+        """Two-pass render (analysis, then generation) into output_path."""
+
         def report_progress(stage, percent):
             if progress_callback:
                 progress_callback(stage, percent)
@@ -799,6 +852,7 @@ class BabyNoiseEngineOptimized:
         # Calculate exact gain needed
         measured_lufs = self.calculate_final_lufs()
         gain_db = self.target_lufs - measured_lufs
+        requested_gain_db = gain_db
 
         # Safety: Limit gain to prevent clipping
         # Calculate maximum safe gain based on measured peak and limiter threshold
@@ -814,6 +868,16 @@ class BabyNoiseEngineOptimized:
             gain_db = max_safe_gain_db
 
         gain_linear = 10 ** (gain_db / 20)
+
+        # Loudness actually reached, in analyzer-facing terms (what the file
+        # will measure), and a note when the guard held it below the target.
+        self.achieved_lufs = measured_lufs + gain_db - self.render_lufs_offset
+        withheld_db = requested_gain_db - gain_db
+        if withheld_db > 0.05:
+            self.render_warning = (
+                f"rendered at about {self.achieved_lufs:.1f} LUFS, "
+                f"{withheld_db:.1f} LU below the {self.target_lufs_analyzer:.1f} "
+                "LUFS target (true-peak ceiling)")
 
         print(f"Pass 1 complete: Measured LUFS: {measured_lufs:.1f}, Applying gain: {gain_db:.1f} dB")
 
@@ -832,11 +896,21 @@ class BabyNoiseEngineOptimized:
         with sf.SoundFile(output_path, 'w', samplerate=self.sample_rate,
                          channels=self.channels, subtype=subtype, format='FLAC') as f:
 
+            # The limiter delays its output by the lookahead; drop that
+            # leading silence so the file is exactly total_samples long (the
+            # flush below supplies the tail).
+            skip = self.lookahead_limiter.get_latency_samples()
+
             for block, block_start in self._generate_blocks(self.total_samples):
                 block = self._apply_fades(block, block_start)
                 block = block * gain_linear
 
-                f.write(self._finalize_chunk(block))
+                out = self._finalize_chunk(block)
+                if skip:
+                    drop = min(skip, len(out))
+                    out = out[drop:]
+                    skip -= drop
+                f.write(out)
                 report_progress("Generating",
                                 50 + int((block_start + len(block)) / self.total_samples * 50))
 
@@ -858,19 +932,21 @@ class BabyNoiseEngineOptimized:
             audio_file['TITLE'] = title
             audio_file['ALBUM'] = 'Focus & Sleep Sounds'
             audio_file['ARTIST'] = 'AudioEngine'
-            audio_file['DATE'] = str(datetime.now().year)
             audio_file['GENRE'] = 'Ambient'
             comment = (f'Duration: {self.duration_seconds/60:.1f} min, '
-                       f'LUFS: {self.target_lufs}, Peak limit: {self.peak_limit_dbfs} dBTP, '
-                       f'Type: {self.noise_type}, Mode: {self.mode}')
+                       f'LUFS: {self.achieved_lufs:.1f}, Peak limit: {self.peak_limit_dbfs} dBTP, '
+                       f'Type: {self.noise_type}, Mode: {self.mode}, '
+                       f'Seed: {self.base_seed}')
             if self.mode == 'preset':
                 comment += f', Preset: {self.preset_id}'
             elif self.mode == 'match':
                 comment += f', Match: {self.match_name}'
             if self.vary > 0:
                 comment += f', Vary: {self.vary:.2f}'
+            if self.correction_tag:
+                comment += f', Correction: {self.correction_tag}'
             audio_file['COMMENT'] = comment
-            audio_file['ENCODER'] = 'AudioEngine v4.0'
+            audio_file['ENCODER'] = 'AudioEngine v5.0'
             audio_file.save()
             print("Metadata embedded successfully!")
         except ImportError:
@@ -878,45 +954,43 @@ class BabyNoiseEngineOptimized:
         except Exception as e:
             print(f"Warning: Could not embed metadata: {e}")
 
-        print(f"\nTarget LUFS: {self.target_lufs:.1f}"
-              + (f" (analyzer-facing {self.target_lufs_analyzer:.1f})"
-                 if self.render_lufs_offset else ""))
-        print(f"Audio saved: {output_path}")
-        report_progress("Complete", 100)
 
+def render_noise(noise_type='white', duration='1 hour', show_progress=False,
+                 stereo_width=None, seed=None, output=None, **engine_kwargs):
+    """Build an engine and render one file; returns the filename.
 
-def main_optimized(noise_type='white', duration='1 hour', show_progress=False,
-                   stereo_width=None, seed=None, output=None, **engine_kwargs):
-    """Main function to generate noise using optimized engine"""
+    Raises ValueError for invalid input. The default filename records the
+    seed, so renders that differ only by seed never overwrite each other."""
 
     def progress_callback(stage, percent):
-        if show_progress:
-            print(f"[{stage}] {percent}% complete")
+        print(f"[{stage}] {percent}% complete")
 
+    engine = BabyNoiseEngineOptimized(
+        noise_type=noise_type,
+        duration_str=duration,
+        stereo_width=stereo_width,
+        seed=seed,
+        **engine_kwargs,
+    )
+
+    name = engine.preset_id if engine.mode == 'preset' else engine.noise_type
+    vary_tag = f"_vary{int(round(engine.vary * 100))}" if engine.vary > 0 else ""
+    filename = output or (f"{name}_noise_{duration.replace(' ', '_')}{vary_tag}"
+                          f"_seed{engine.base_seed}_optimized.flac")
+    engine.generate_and_save_optimized(filename, progress_callback if show_progress else None)
+    return filename
+
+
+def main_optimized(*args, **kwargs):
+    """render_noise for callers that want None instead of an exception on
+    invalid input (unexpected errors still propagate)."""
     try:
-        engine = BabyNoiseEngineOptimized(
-            noise_type=noise_type,
-            duration_str=duration,
-            stereo_width=stereo_width,
-            seed=seed,
-            **engine_kwargs,
-        )
-
-        name = engine.preset_id if engine.mode == 'preset' else engine.noise_type
-        vary_tag = f"_vary{int(round(engine.vary * 100))}" if engine.vary > 0 else ""
-        filename = output or f"{name}_noise_{duration.replace(' ', '_')}{vary_tag}_optimized.flac"
-        engine.generate_and_save_optimized(filename, progress_callback if show_progress else None)
-
-        return filename
-
+        return render_noise(*args, **kwargs)
     except ValueError as e:
         print(f"Input error: {e}")
         return None
     except MemoryError:
-        print(f"Out of memory!")
-        return None
-    except Exception as e:
-        print(f"Unexpected error: {e}")
+        print("Out of memory!")
         return None
 
 
@@ -969,7 +1043,7 @@ def _build_arg_parser():
     # Verification
     p.add_argument('--verify', action='store_true',
                    help='closed-loop check: render 300 s, analyze, report vs target, '
-                        'apply one correction pass if needed')
+                        'apply up to two correction passes if needed')
     return p
 
 
@@ -984,9 +1058,11 @@ def _parse_band_boosts(items):
     return boosts
 
 
-# Example usage
-if __name__ == "__main__":
-    args = _build_arg_parser().parse_args()
+def main(argv=None):
+    """CLI entry point. Returns the process exit code: 0 on success (or a
+    passing --verify), 1 when a render or verification fails, 2 for invalid
+    arguments."""
+    args = _build_arg_parser().parse_args(argv)
 
     if args.list_presets:
         from presets import PRESETS
@@ -1000,74 +1076,94 @@ if __name__ == "__main__":
             print(f"{fam}:")
             for pid in by_family[fam]:
                 print(f"  {pid:20s} {PRESETS[pid]['description']}")
-        raise SystemExit(0)
+        return 0
 
     engine_kwargs = {}
 
     if args.save_preset and not args.match:
         print("error: --save-preset requires --match")
-        raise SystemExit(2)
+        return 2
 
     if args.vary is not None and (args.match or args.slope is not None):
         print("error: --vary applies to presets only, not --match or --slope")
-        raise SystemExit(2)
+        return 2
 
-    if args.match:
-        from match import load_match_target
-        target = load_match_target(args.match, index=args.match_index,
-                                   substring=args.match_file)
-        print(f"Match target: {target.name}")
-        engine_kwargs['match_target'] = target
-        noise_type = args.noise or 'white'
-        if args.save_preset:
-            from presets import save_custom_preset, preset_entry_from_match
-            from envelopes import FAMILY_ENVELOPES
-            family = args.family
-            if family is None:
-                prefix = args.save_preset.split('_')[0]
-                if prefix in FAMILY_ENVELOPES:
-                    family = prefix
-            entry = preset_entry_from_match(target, family=family)
-            save_custom_preset(args.save_preset, entry)
-            print(f"Saved custom preset {args.save_preset!r} (from {target.name}, "
-                  f"family {entry['family']}) to presets_custom.json")
-            raise SystemExit(0)
-    elif args.preset:
-        engine_kwargs['preset'] = args.preset
-        # Keep the noise family consistent with the preset for metadata
-        noise_type = args.noise or args.preset.split('_')[0]
-    elif args.slope is not None:
-        engine_kwargs['spec'] = SpectrumSpec(
-            slope_db_per_octave=args.slope,
-            plateau_hz=args.plateau,
-            lowpass_knee_hz=args.lowpass_knee,
-            lowpass_order=args.lowpass_order,
-            band_boosts=_parse_band_boosts(args.band_boost),
-            hp_hz=args.hp,
+    try:
+        if args.match:
+            from match import load_match_target
+            target = load_match_target(args.match, index=args.match_index,
+                                       substring=args.match_file)
+            print(f"Match target: {target.name}")
+            engine_kwargs['match_target'] = target
+            noise_type = args.noise or 'white'
+            if args.save_preset:
+                from presets import save_custom_preset, preset_entry_from_match
+                from envelopes import FAMILY_ENVELOPES
+                family = args.family
+                if family is None:
+                    prefix = args.save_preset.split('_')[0]
+                    if prefix in FAMILY_ENVELOPES:
+                        family = prefix
+                entry = preset_entry_from_match(target, family=family)
+                save_custom_preset(args.save_preset, entry)
+                print(f"Saved custom preset {args.save_preset!r} (from {target.name}, "
+                      f"family {entry['family']}) to presets_custom.json")
+                return 0
+        elif args.preset:
+            engine_kwargs['preset'] = args.preset
+            # Keep the noise family consistent with the preset for metadata
+            noise_type = args.noise or args.preset.split('_')[0]
+        elif args.slope is not None:
+            engine_kwargs['spec'] = SpectrumSpec(
+                slope_db_per_octave=args.slope,
+                plateau_hz=args.plateau,
+                lowpass_knee_hz=args.lowpass_knee,
+                lowpass_order=args.lowpass_order,
+                band_boosts=_parse_band_boosts(args.band_boost),
+                hp_hz=args.hp,
+            )
+            noise_type = args.noise or 'white'
+        else:
+            noise_type = args.noise or 'pink'
+
+        if args.verify:
+            from match import verify_engine_kwargs, AnalyzerNotConfigured
+            try:
+                report = verify_engine_kwargs(
+                    noise_type=noise_type,
+                    stereo_width=args.stereo_width, correlation=args.correlation,
+                    target_lufs=args.lufs, seed=args.seed, vary=args.vary,
+                    **engine_kwargs)
+            except AnalyzerNotConfigured as e:
+                print(f"error: {e}")
+                return 2
+            return 0 if report['ok'] else 1
+
+        filename = render_noise(
+            noise_type=noise_type,
+            duration=args.duration,
+            show_progress=True,
+            stereo_width=args.stereo_width,
+            seed=args.seed,
+            target_lufs=args.lufs,
+            correlation=args.correlation,
+            vary=args.vary,
+            output=args.output,
+            **engine_kwargs,
         )
-        noise_type = args.noise or 'white'
-    else:
-        noise_type = args.noise or 'pink'
+    except ValueError as e:
+        print(f"Input error: {e}")
+        return 2
+    except MemoryError:
+        print("Out of memory!")
+        return 1
+    except OSError as e:
+        print(f"File error: {e}")
+        return 1
 
-    if args.verify:
-        from match import verify_engine_kwargs
-        verify_engine_kwargs(noise_type=noise_type,
-                             stereo_width=args.stereo_width, correlation=args.correlation,
-                             target_lufs=args.lufs, seed=args.seed, vary=args.vary,
-                             **engine_kwargs)
-        raise SystemExit(0)
+    print(f"\nOptimized generation complete! Output: {filename}")
+    return 0
 
-    filename = main_optimized(
-        noise_type=noise_type,
-        duration=args.duration,
-        show_progress=True,
-        stereo_width=args.stereo_width,
-        seed=args.seed,
-        target_lufs=args.lufs,
-        correlation=args.correlation,
-        vary=args.vary,
-        output=args.output,
-        **engine_kwargs,
-    )
-    if filename:
-        print(f"\nOptimized generation complete! Output: {filename}")
+
+if __name__ == "__main__":
+    raise SystemExit(main())

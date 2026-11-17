@@ -809,6 +809,46 @@ class TestVariationCustomPresets(unittest.TestCase):
             self.assertAlmostEqual(ce, c0, delta=0.02, msg=pid)
 
 
+class TestLookaheadLimiter(unittest.TestCase):
+    """F10d: limiter behavior with the float32 / cached-kernel oversampling path."""
+
+    def _run(self, x, threshold_db=-1.0):
+        from app import LookaheadLimiter, LimiterConfig
+        cfg = LimiterConfig(threshold_db=threshold_db)
+        lim = LookaheadLimiter(cfg)
+        out = lim.process(x)
+        tail = lim.process(np.zeros((cfg.lookahead_samples, cfg.channels),
+                                    dtype=np.float32))
+        return np.vstack([out, tail]), cfg
+
+    def test_limits_true_peaks(self):
+        rng = np.random.default_rng(0)
+        x = (rng.standard_normal((48000, 2)) * 0.5).astype(np.float32)  # hot
+        out, cfg = self._run(x)
+        la = cfg.lookahead_samples
+        self.assertLessEqual(float(np.max(np.abs(out[la:la + len(x)]))),
+                             cfg.threshold_linear * 1.02)
+
+    def test_quiet_signal_passes_unchanged(self):
+        rng = np.random.default_rng(1)
+        x = (rng.standard_normal((48000, 2)) * 0.01).astype(np.float32)  # below the ceiling
+        out, cfg = self._run(x)
+        la = cfg.lookahead_samples
+        np.testing.assert_allclose(out[la:la + len(x)], x, atol=1e-4)
+
+    def test_static_gain_never_boosts(self):
+        """v5: no knee - unity gain up to the ceiling, never above unity
+        (the v4 'soft knee' raised peaks just under the ceiling by 0.25 dB)."""
+        from app import LookaheadLimiter, LimiterConfig
+        cfg = LimiterConfig(threshold_db=-1.0)
+        peaks = np.linspace(0.0, 1.5, 301)
+        g = LookaheadLimiter(cfg)._calculate_gain_reduction_vectorized(peaks)
+        self.assertLessEqual(float(g.max()), 1.0)
+        under = peaks <= cfg.threshold_linear
+        np.testing.assert_array_equal(g[under], 1.0)
+        np.testing.assert_allclose((peaks * g)[~under], cfg.threshold_linear)
+
+
 class TestFadesAndDuration(unittest.TestCase):
     """F7: true 5 s fades (global sample position) + minimum duration."""
 
@@ -927,6 +967,371 @@ class TestMatchParsing(unittest.TestCase):
         path = self._write([self._result('a.mp3')])
         with self.assertRaises(ValueError):
             load_match_target(path, index=5)
+
+
+def _quiet():
+    """Context manager silencing the engine's progress prints."""
+    import contextlib
+    import io
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+class TestBlendPowerPreservation(unittest.TestCase):
+    """v5: the stereo blend never changes a channel's spectrum."""
+
+    @staticmethod
+    def _channel_power(sp):
+        ind = 0.0 if sp._fir_ind is None else np.abs(np.fft.rfft(sp._fir_ind)) ** 2
+        cl = np.abs(np.fft.rfft(sp._fir_common_l)) ** 2
+        cr = cl if sp._fir_common_r is None \
+            else np.abs(np.fft.rfft(sp._fir_common_r)) ** 2
+        return cl + ind, cr + ind
+
+    def test_per_band_targets_do_not_notch_the_spectrum(self):
+        """Differing adjacent-band targets (incl. sign flips) leave both
+        channels on the target curve; v4 notched up to -3 dB at 250 Hz/4 kHz."""
+        spec = SpectrumSpec(slope_db_per_octave=-3.0)
+        f = np.fft.rfftfreq(32768, 1.0 / FS)
+        m = (f > 40) & (f < 16000)
+        with _quiet():
+            ref, _ = self._channel_power(
+                SpectralProcessor(FS, spec.gain_db, correlation=0.0))
+            # A sign flip puts a sqrt cusp in the blend weights where rho(f)
+            # crosses zero; the finite FIR rounds it off, costing a few
+            # hundredths of a dB there (0.07 dB measured for the double flip).
+            for bands, tol_db in (((0.0, 0.5, -0.8), 0.05),
+                                  ((0.0, 0.0, -1.0), 0.05),
+                                  ((0.9, -0.6, 0.3), 0.1)):
+                sp = SpectralProcessor(FS, spec.gain_db, correlation_bands=bands)
+                for ch in self._channel_power(sp):
+                    err = 10.0 * np.log10(ch[m] / ref[m])
+                    self.assertLess(float(np.abs(err).max()), tol_db, msg=str(bands))
+
+
+class TestCorrelationCalibrationReport(unittest.TestCase):
+    """Issue 1: an unreachable correlation target is reported, not silent."""
+
+    def test_unreachable_target_is_reported(self):
+        import contextlib
+        import io
+        from presets import PRESETS, preset_gain_fn
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sp = SpectralProcessor(FS, preset_gain_fn(PRESETS['pink_deep']),
+                                   correlation_bands=(0.0, 0.0, -0.8))
+        self.assertGreater(sp.calibration_error, 0.05)
+        self.assertIn('unreachable', buf.getvalue())
+        self.assertIn('high-band', buf.getvalue())
+
+    def test_catalog_targets_are_reachable(self):
+        import contextlib
+        import io
+        from presets import PRESETS, preset_gain_fn
+        for pid, p in PRESETS.items():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                sp = SpectralProcessor(
+                    FS, preset_gain_fn(p), correlation=p.get('correlation', 0.0),
+                    correlation_bands=p.get('correlation_bands'))
+            self.assertLess(sp.calibration_error, 0.05, msg=pid)
+            self.assertNotIn('unreachable', buf.getvalue(), msg=pid)
+
+    def test_engine_exposes_prediction(self):
+        from app import BabyNoiseEngineOptimized
+        with _quiet():
+            e = BabyNoiseEngineOptimized(preset='pink_deep', duration_str='15 sec')
+        pred = e.analysis_target['correlation_predicted']
+        self.assertEqual(len(pred), 4)  # broadband, low, mid, high
+        self.assertAlmostEqual(pred[3], e.correlation_bands[2], delta=0.05)
+
+
+class TestVerifierGates(unittest.TestCase):
+    """Issue 2: per-band correlation is gated; nothing passes vacuously."""
+
+    @staticmethod
+    def _bands(level=-40.0):
+        return [(float(c), level) for c in THIRD_OCTAVE_CENTERS]
+
+    def _cmp(self, **kw):
+        from match import compare_results
+        args = dict(expected_bands=self._bands(), measured_bands=self._bands(),
+                    lufs_target=-14.0, lufs_measured=-14.0,
+                    corr_target=0.3, corr_measured=0.3)
+        args.update(kw)
+        return compare_results(**args)
+
+    def test_baseline_passes(self):
+        self.assertTrue(self._cmp()['ok'])
+
+    def test_per_band_correlation_is_gated(self):
+        good = self._cmp(corr_bands_target=(0.0, 0.0, -0.8),
+                         corr_bands_measured=(0.0, 0.01, -0.78))
+        self.assertTrue(good['ok'])
+        bad = self._cmp(corr_bands_target=(0.0, 0.0, -0.8),
+                        corr_bands_measured=(0.0, 0.0, -0.42))
+        self.assertFalse(bad['corr_bands_ok'])
+        self.assertFalse(bad['ok'])
+        self.assertEqual([r['ok'] for r in bad['corr_band_rows']],
+                         [True, True, False])
+
+    def test_band_below_floor_is_reported_not_gated(self):
+        """A band with no content above the floor reads noise (brown_abyss
+        high band: +0.59 measured vs +0.35) and must not fail the run."""
+        exp = [(float(c), -40.0 if c < 4000 else -120.0)
+               for c in THIRD_OCTAVE_CENTERS]
+        r = self._cmp(expected_bands=exp, measured_bands=exp,
+                      corr_bands_target=(0.35, 0.35, 0.35),
+                      corr_bands_measured=(0.35, 0.35, 0.59))
+        self.assertTrue(r['ok'])
+        self.assertIn('skipped', r['corr_band_rows'][2]['note'])
+
+    def test_no_overlapping_bands_fails(self):
+        meas = [(c * 1.07, -40.0) for c in THIRD_OCTAVE_CENTERS]
+        r = self._cmp(measured_bands=meas)
+        self.assertEqual(r['bands_compared'], 0)
+        self.assertFalse(r['bands_ok'])
+        self.assertFalse(r['ok'])
+
+    def test_center_formatting_is_tolerated(self):
+        meas = [(c + 1e-7, -40.0) for c in THIRD_OCTAVE_CENTERS]
+        r = self._cmp(measured_bands=meas)
+        self.assertEqual(r['bands_compared'], len(THIRD_OCTAVE_CENTERS))
+        self.assertTrue(r['ok'])
+
+    def test_missing_measurements_fail(self):
+        self.assertFalse(self._cmp(corr_measured=None)['ok'])
+        self.assertFalse(self._cmp(slope_target=-4.5, slope_measured=None)['ok'])
+        r = self._cmp(corr_bands_target=(0.0, 0.0, 0.0),
+                      corr_bands_measured=(0.0, None, 0.0))
+        self.assertFalse(r['ok'])
+
+    def test_report_renders_new_rows(self):
+        from match import format_report
+        r = self._cmp(corr_measured=None, corr_bands_target=(0.0, 0.0, -0.8),
+                      corr_bands_measured=(0.0, 0.0, -0.42))
+        text = format_report('t', r)
+        self.assertIn('high -0.42/-0.80 (FAIL)', text)
+        self.assertIn('not measured', text)
+        self.assertTrue(text.endswith('RESULT: FAIL'))
+
+
+class TestCorrectionLifecycle(unittest.TestCase):
+    """Issue 6: a correction reaches corrections.json only once a render
+    confirms it; analyzer and render are stubbed."""
+
+    PRESET = 'white_dark'
+
+    def _analysis(self, bump_db=0.0):
+        from presets import PRESETS, preset_target_bands
+        p = PRESETS[self.PRESET]
+        bands = [{'center_hz': c, 'level_dbfs': l - 30.0 + (bump_db if c == 1000.0 else 0.0)}
+                 for c, l in preset_target_bands(p)]
+        rho = p['correlation']
+        return {'third_octave_bands': bands,
+                'loudness': {'lufs_integrated': p['lufs']},
+                'stereo_correlation': {'broadband': rho, 'low': rho, 'mid': rho, 'high': rho},
+                'spectral': {'slope_db_per_octave': p['measured_slope']}}
+
+    def _verify(self, analyses):
+        from unittest import mock
+        import app
+        import match
+        seq = iter(analyses)
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'corrections.json')
+            with mock.patch.object(app, 'CORRECTIONS_PATH', path), \
+                    mock.patch.object(match, 'require_analyzer', lambda: None), \
+                    mock.patch.object(match, '_render', lambda engine, p: None), \
+                    mock.patch.object(match, 'run_analyzer', lambda p: next(seq)), \
+                    _quiet():
+                report = match.verify_engine_kwargs(out_dir=td, preset=self.PRESET)
+            stored = None
+            if os.path.exists(path):
+                with open(path, encoding='utf-8') as fh:
+                    stored = json.load(fh)
+        return report, stored
+
+    def test_passing_run_stores_nothing(self):
+        report, stored = self._verify([self._analysis()])
+        self.assertTrue(report['ok'])
+        self.assertIsNone(stored)
+
+    def test_unconfirmed_correction_is_not_stored(self):
+        report, stored = self._verify([self._analysis(4.0)] * 3)
+        self.assertFalse(report['ok'])
+        self.assertIsNone(stored)
+
+    def test_confirmed_correction_is_stored(self):
+        report, stored = self._verify([self._analysis(4.0), self._analysis()])
+        self.assertTrue(report['ok'])
+        self.assertEqual(len(stored), 1)
+        entry = next(iter(stored.values()))
+        delta_1k = entry['deltas'][entry['centers'].index(1000.0)]
+        self.assertAlmostEqual(delta_1k, 4.0, delta=0.01)
+
+    def test_engine_uses_the_store_it_is_given(self):
+        from app import BabyNoiseEngineOptimized
+        from spectrum import curve_fingerprint
+        from presets import PRESETS, preset_gain_fn
+        fp = curve_fingerprint(preset_gain_fn(PRESETS[self.PRESET]))
+        store = {fp: {'centers': [float(c) for c in THIRD_OCTAVE_CENTERS],
+                      'deltas': [1.0] * len(THIRD_OCTAVE_CENTERS)}}
+        with _quiet():
+            plain = BabyNoiseEngineOptimized(preset=self.PRESET, duration_str='15 sec',
+                                             corrections={})
+            fixed = BabyNoiseEngineOptimized(preset=self.PRESET, duration_str='15 sec',
+                                             corrections=store)
+        self.assertIsNone(plain.correction_tag)
+        self.assertTrue(fixed.correction_tag.startswith(fp + ':'))
+
+
+class TestCliAndFileContract(unittest.TestCase):
+    """Issues 4/5 + file contract: exit codes, seed in name and metadata,
+    exact length, no partial files."""
+
+    def _main(self, argv):
+        import app
+        with _quiet():
+            return app.main(argv)
+
+    def test_invalid_input_exits_2(self):
+        self.assertEqual(self._main(['--preset', 'does_not_exist']), 2)
+        self.assertEqual(self._main(['--duration', 'soon']), 2)
+        self.assertEqual(self._main(['--duration', '2 hours and a bit']), 2)
+
+    def test_verify_exit_codes(self):
+        from unittest import mock
+        import match
+        for ok, code in ((True, 0), (False, 1)):
+            with mock.patch.object(match, 'verify_engine_kwargs',
+                                   lambda **kw: {'ok': ok}):
+                self.assertEqual(self._main(['--verify', '--preset', 'white_dark']), code)
+
+    def test_verify_without_analyzer_exits_2(self):
+        from unittest import mock
+        import match
+        with mock.patch.object(match, 'ANALYZER_PY', None), \
+                mock.patch.object(match, 'ANALYZER_SCRIPT', None):
+            self.assertEqual(self._main(['--verify', '--preset', 'white_dark']), 2)
+
+    def test_default_filename_metadata_and_length(self):
+        import soundfile as sf
+        try:
+            from mutagen.flac import FLAC
+        except ImportError:
+            FLAC = None
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            os.chdir(td)
+            try:
+                for seed in (77, 78):
+                    self.assertEqual(self._main(
+                        ['--preset', 'pink_thick', '--duration', '15 sec',
+                         '--seed', str(seed)]), 0)
+                names = sorted(os.listdir(td))
+                self.assertEqual(names, [
+                    'pink_thick_noise_15_sec_seed77_optimized.flac',
+                    'pink_thick_noise_15_sec_seed78_optimized.flac'])  # no .part left
+                self.assertEqual(sf.info(names[0]).frames, 15 * FS)
+                if FLAC is not None:
+                    tags = FLAC(names[0])
+                    comment = tags['COMMENT'][0]
+                    self.assertIn('Seed: 77', comment)
+                    self.assertIn('Correction: ', comment)  # pink_thick has one
+                    self.assertEqual(tags['ENCODER'][0], 'AudioEngine v5.0')
+                    self.assertNotIn('DATE', tags)
+            finally:
+                os.chdir(cwd)
+
+    def test_failed_render_leaves_no_file(self):
+        from unittest import mock
+        from app import BabyNoiseEngineOptimized
+        with tempfile.TemporaryDirectory() as td:
+            with _quiet():
+                e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='15 sec', seed=1)
+                with mock.patch.object(e, '_apply_fades', side_effect=RuntimeError('boom')):
+                    with self.assertRaises(RuntimeError):
+                        e.generate_and_save_optimized(os.path.join(td, 'x.flac'))
+            self.assertEqual(os.listdir(td), [])
+
+    def test_default_seed_follows_the_preset(self):
+        from app import BabyNoiseEngineOptimized
+        with _quiet():
+            seeds = [BabyNoiseEngineOptimized(preset=pid, noise_type='pink',
+                                              duration_str='15 sec').base_seed
+                     for pid in ('pink_deep', 'pink_classic_deep', 'pink_deep')]
+        self.assertNotEqual(seeds[0], seeds[1])
+        self.assertEqual(seeds[0], seeds[2])
+
+
+class TestDurationParsing(unittest.TestCase):
+    def test_accepted_forms(self):
+        from app import BabyNoiseEngineOptimized as E
+        for text, seconds in (('30 mins', 1800), ('1 hour', 3600), ('300 sec', 300),
+                              ('1.5 hours', 5400), ('2 hours 30 mins', 9000),
+                              ('1h30m', 5400), ('90s', 90), (' 12 Hours ', 43200)):
+            self.assertAlmostEqual(E._parse_duration(text), seconds, msg=text)
+
+    def test_rejected_forms(self):
+        from app import BabyNoiseEngineOptimized as E
+        for text in ('', 'soon', '30', '2 hours and a bit', '5 parsecs',
+                     '0 mins', '13 hours', '12 hours 1 sec'):
+            with self.assertRaises(ValueError, msg=text):
+                E._parse_duration(text)
+
+
+class TestLoudnessReporting(unittest.TestCase):
+    """The render records the loudness it reached, and says so when the
+    true-peak guard holds it below the target."""
+
+    def _render(self, **kw):
+        from app import BabyNoiseEngineOptimized
+        with tempfile.TemporaryDirectory() as td, _quiet():
+            e = BabyNoiseEngineOptimized(noise_type='pink', duration_str='15 sec',
+                                         seed=2, **kw)
+            e.generate_and_save_optimized(os.path.join(td, 'l.flac'))
+        return e
+
+    def test_normal_render_hits_target_without_warning(self):
+        e = self._render()
+        self.assertIsNone(e.render_warning)
+        self.assertAlmostEqual(e.achieved_lufs, e.target_lufs_analyzer, delta=0.01)
+
+    def test_guarded_render_reports_shortfall(self):
+        e = self._render(target_lufs=-3.0)
+        self.assertIsNotNone(e.render_warning)
+        self.assertLess(e.achieved_lufs, -3.0)
+
+
+class TestCustomPresetRefresh(unittest.TestCase):
+    def test_refresh_adds_and_removes(self):
+        import presets
+        entry = {'bands': [[c, -40.0] for c in THIRD_OCTAVE_CENTERS],
+                 'lufs': -16.0, 'correlation': 0.2, 'measured_slope': -3.0,
+                 'description': 'unit test refresh'}
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, 'presets_custom.json')
+            try:
+                presets.save_custom_preset('unit_refresh', entry, path=path)
+                presets.refresh_custom_presets(path)
+                self.assertIn('unit_refresh', presets.PRESETS)
+                with open(path, 'w', encoding='utf-8') as fh:
+                    json.dump({}, fh)
+                presets.refresh_custom_presets(path)
+                self.assertNotIn('unit_refresh', presets.PRESETS)
+                self.assertIn('white_dark', presets.PRESETS)
+            finally:
+                presets.refresh_custom_presets()  # back to the real file
+
+
+class TestWebRequestValidation(unittest.TestCase):
+    def test_non_json_body_is_a_400(self):
+        import web_app
+        client = web_app.app.test_client()
+        r = client.post('/generate', data='not json', content_type='text/plain')
+        self.assertEqual(r.status_code, 400)
+        r = client.post('/generate', json=['a', 'list'])
+        self.assertEqual(r.status_code, 400)
 
 
 if __name__ == '__main__':

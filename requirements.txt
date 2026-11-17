@@ -4,10 +4,12 @@
 # Flask Web Application
 flask>=2.3.0
 
-# Audio Processing
-numpy>=1.24.0
-scipy>=1.10.0
-soundfile>=0.12.0
+# Audio Processing - pinned exactly: these libraries determine the rendered
+# bytes (RNG stream, FFT, FLAC encoding), so "same seed = identical file"
+# only holds across machines on the same versions.
+numpy==2.4.1
+scipy==1.17.0
+soundfile==0.13.1
 
 # FLAC Metadata Embedding
-mutagen>=1.46.0
+mutagen==1.47.0

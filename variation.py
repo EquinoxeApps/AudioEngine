@@ -152,8 +152,11 @@ def _gaussian_bump(f, center_hz, amp_db, q):
     return amp_db * np.exp(-(d ** 2) / (2.0 * sigma ** 2))
 
 
-def sample_variation(preset_id, seed, vary):
+def sample_variation(preset_id, seed, vary, corrections=None):
     """Sample a seeded variation of a preset's target. Pure.
+
+    corrections: correction store to compose the base preset's stored
+    correction from; defaults to corrections.json.
 
     Returns (curve_fn, lufs, corr, corr_bands, expected_bands):
       curve_fn:      base preset curve + stored correction + perturbation
@@ -187,8 +190,9 @@ def sample_variation(preset_id, seed, vary):
     env = FAMILY_ENVELOPES[family]
 
     # Base target: preset curve with its stored correction applied FIRST.
-    base_fn, _fp, _had = apply_stored_correction(
-        preset_gain_fn(p), load_corrections(CORRECTIONS_PATH))
+    store = corrections if corrections is not None \
+        else load_corrections(CORRECTIONS_PATH)
+    base_fn, _fp, _had = apply_stored_correction(preset_gain_fn(p), store)
 
     rng = np.random.default_rng(_vary_seed(int(seed) & 0x7FFFFFFF, preset_id))
 

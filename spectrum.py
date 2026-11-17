@@ -376,6 +376,10 @@ def apply_stored_correction(gain_db_fn, store):
 # The analyzer's stereo_correlation bands: (20-250, 250-4000, 4000-0.95*nyq).
 ANALYZER_CORR_BAND_LO_HZ = 20.0
 
+# A per-band correlation target whose predicted analyzer reading is further
+# off than this after calibration is reported as unreachable.
+CALIBRATION_WARN_TOL = 0.05
+
 
 def analyzer_corr_band_weights(freqs, sample_rate):
     """Power responses |H(f)|^4 of the analyzer's correlation bandpasses.
@@ -409,10 +413,12 @@ class SpectralProcessor:
     """Streamed overlap-save FFT shaper + stereo correlation blender.
 
     Three noise sources are processed per chunk: a shared bed (common) and
-    one independent stream per output channel. Each correlation band b with
-    target rho_b mixes sqrt(|rho_b|) of the bed with sqrt(1-|rho_b|) of the
-    independent stream (sign flips on the right channel for rho_b < 0), which
-    yields interchannel correlation ~= rho_b in that band.
+    one independent stream per output channel. The per-band targets are
+    cross-faded into one correlation profile rho(f); every frequency then
+    mixes sqrt(|rho(f)|) of the bed with sqrt(1-|rho(f)|) of the independent
+    stream (sign flips on the right channel where rho(f) < 0). The two
+    weights are power-complementary at every frequency, so each channel's
+    spectrum is exactly the target curve whatever the correlation targets.
 
     Filtering is exact linear convolution carried across chunks via
     overlap-save, so output is sample-identical to processing the whole
@@ -504,6 +510,22 @@ class SpectralProcessor:
         self.rhos = rhos
         self._design_filters()
 
+        # What the analyzer is predicted to read, and how far that is from
+        # the request. A target can be unreachable: on a steep spectrum the
+        # energy leaking through a bandpass skirt from the neighboring band
+        # dominates the measurement, and the blend saturates at +-1.
+        self.target_rhos = targets
+        self.predicted_correlations = self._predicted_correlations()
+        errs = [abs(t - p) for t, p in
+                zip(targets, self.predicted_correlations[1:])]
+        self.calibration_error = max(errs)
+        if self.calibration_error > CALIBRATION_WARN_TOL:
+            for name, t, p, e in zip(('low', 'mid', 'high'), targets,
+                                     self.predicted_correlations[1:], errs):
+                if e > CALIBRATION_WARN_TOL:
+                    print(f"WARNING: {name}-band correlation target {t:+.2f} is "
+                          f"unreachable for this spectrum; predicted {p:+.2f}")
+
     # -- filter design -----------------------------------------------------
 
     def _band_masks(self, freqs):
@@ -529,23 +551,21 @@ class SpectralProcessor:
         H = 10.0 ** (g / 20.0)
         H[0] = 0.0  # hard DC block
 
-        low, mid, high = self._band_masks(freqs)
-        masks = (low, mid, high)
+        # Cross-fade the per-band targets into one correlation profile, then
+        # derive both source weights from it. Cross-fading the weights
+        # themselves is not power-preserving: where adjacent bands differ the
+        # channel spectrum notches at the crossover (-3 dB for rho 0 -> -1).
+        rho_f = np.zeros_like(H)
+        for rho, mask in zip(self.rhos, self._band_masks(freqs)):
+            rho_f += mask * rho
+        rho_f = np.clip(rho_f, -1.0, 1.0)
+        c = np.sqrt(np.abs(rho_f))
+        s = np.sqrt(1.0 - np.abs(rho_f))
 
-        # Combined zero-phase responses per source/ear pair
-        resp_common_l = np.zeros_like(H)
-        resp_common_r = np.zeros_like(H)
-        resp_ind = np.zeros_like(H)
-        for rho, mask in zip(self.rhos, masks):
-            c = np.sqrt(abs(rho))
-            s = np.sqrt(1.0 - abs(rho))
-            sign = 1.0 if rho >= 0 else -1.0
-            resp_common_l += mask * c
-            resp_common_r += mask * sign * c
-            resp_ind += mask * s
-        resp_common_l *= H
-        resp_common_r *= H
-        resp_ind *= H
+        # Zero-phase responses per source/ear pair
+        resp_common_l = c * H
+        resp_common_r = np.where(rho_f < 0, -1.0, 1.0) * c * H
+        resp_ind = s * H
 
         window = _kaiser(M)
         self._mono = bool(np.allclose(resp_common_l, resp_common_r) and

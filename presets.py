@@ -2,9 +2,9 @@
 """
 Named preset library, derived from the competitor measurement clusters.
 
-Fitting: tune_presets.py refines parametric starting points with the
-analyzer in the loop so each preset *measures* like its cluster (fitted
-slope, centroid), not just its own target curve. The nominal spec slopes
+Fitting: the parametric starting points were refined with the analyzer in
+the loop (tune_presets.py, now in git history) so each preset *measures*
+like its cluster (fitted slope, centroid), not just its own target curve. The nominal spec slopes
 below are therefore steeper than the measured slopes where a plateau dilutes
 the analyzer's fit range - the measured values are the product targets:
 
@@ -73,9 +73,13 @@ PRESETS = {
         'lufs': -17.0,
         'measured_slope': -14.2,
         'correlation': 0.0,
-        'correlation_bands': (0.0, 0.0, -0.8),
+        # High band: the cluster's -0.8 is unreachable on a curve this steep
+        # (mid-band energy leaking through the analyzer's 4 kHz skirt
+        # dominates the reading); -0.44 is what a fully out-of-phase top
+        # measures, so that is the target.
+        'correlation_bands': (0.0, 0.0, -0.44),
         'description': '"Soothing/thick" cluster: energy below ~160 Hz, stable bottom, '
-                       'strongly out-of-phase top (measures ~-14.2 dB/oct)',
+                       'out-of-phase top (measures ~-14.2 dB/oct)',
     },
     'pink_warm_432': {
         'spec': SpectrumSpec(slope_db_per_octave=-8.5, plateau_hz=80.0, hp_hz=60.0,
@@ -361,5 +365,22 @@ def preset_entry_from_match(target, description=None, family=None):
     }
 
 
+_custom_ids = set()
+
+
+def refresh_custom_presets(path=_CUSTOM_PATH):
+    """Re-read presets_custom.json into PRESETS, in place.
+
+    Long-running processes (the web app) call this so presets saved or
+    removed after startup show up without a restart.
+    """
+    custom = load_custom_presets(path)
+    for pid in _custom_ids - set(custom):
+        PRESETS.pop(pid, None)
+    PRESETS.update(custom)
+    _custom_ids.clear()
+    _custom_ids.update(custom)
+
+
 # Custom presets merge into the catalog at import time.
-PRESETS.update(load_custom_presets())
+refresh_custom_presets()

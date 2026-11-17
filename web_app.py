@@ -50,6 +50,7 @@ class GenerationTask:
         self.status = 'pending'  # pending, generating, complete, error
         self.filename = None
         self.error_message = None
+        self.warning = None  # e.g. rendered below the loudness target
         self.created_at = datetime.now()
 
     def to_dict(self):
@@ -64,7 +65,8 @@ class GenerationTask:
             'progress': self.progress,
             'status': self.status,
             'filename': self.filename,
-            'error_message': self.error_message
+            'error_message': self.error_message,
+            'warning': self.warning
         }
 
 
@@ -111,6 +113,7 @@ def generate_noise_worker(task_id):
                 tasks[task_id].status = 'complete'
                 tasks[task_id].progress = 100
                 tasks[task_id].filename = filename
+                tasks[task_id].warning = engine.render_warning
 
     except Exception:
         with tasks_lock:
@@ -131,20 +134,24 @@ def index():
 @app.route('/presets')
 def list_presets():
     """Available spectral presets (id -> description)"""
-    from presets import PRESETS
+    from presets import PRESETS, refresh_custom_presets
+    refresh_custom_presets()  # pick up presets saved since startup
     return jsonify({pid: p['description'] for pid, p in PRESETS.items()})
 
 
 @app.route('/generate', methods=['POST'])
 def start_generation():
     """Start a new noise generation task"""
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Request body must be a JSON object'}), 400
 
     # Validate input: either a preset or a noise family (aliased to a preset
     # by the engine). Unknown extra JSON fields are ignored.
     preset = data.get('preset') or None
     if preset is not None:
-        from presets import PRESETS
+        from presets import PRESETS, refresh_custom_presets
+        refresh_custom_presets()  # pick up presets saved since startup
         if preset not in PRESETS:
             return jsonify({'error': f"Invalid preset. See /presets"}), 400
         # Keep the noise family consistent with the preset for metadata

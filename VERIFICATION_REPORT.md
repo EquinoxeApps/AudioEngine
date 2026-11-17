@@ -205,15 +205,38 @@ RESULT: PASS
   EQ baked in) reproduce the baselines above; amplitude breathing stays
   adult-only.
 
+## v5 changes (not closed-loop verified)
+
+Everything above describes v4 renders. v5 (see CLAUDE.md, Reproducibility)
+changes the rendered audio: a power-preserving stereo blend, no limiter
+knee, trimmed leading silence, per-preset default seeds and `pink_deep`'s
+high-band target. The noise-analysis tool was retired before v5, so v5 was
+validated by the unit suite and the engine's own models rather than by a
+new analyzer run:
+
+- The blend holds each channel's spectrum on the target curve (worst error
+  under 0.01 dB across the catalog; v4 notched up to 3 dB at 4 kHz).
+- The six stored corrections were migrated so each corrected preset's
+  predicted third-octave levels equal its v4 levels within 0.01 dB. Presets
+  without a stored correction lose the crossover notch and so sit closer to
+  their targets than the v4 tables show: predicted 4 kHz band +0.7 dB for
+  `white_drift`, +0.4 dB for `white_airy`, 0.1 dB or less for the rest.
+  `pink_deep`'s 4 kHz band rises about 2.7 dB to its target level; it sits
+  near −120 dBFS, under the floor, where the v4 table shows it −1.98 dB low.
+- The verifier now also gates per-band correlation and fails any check it
+  cannot make; the tables above predate those gates.
+
 ## Known limitations
 
-- `pink_deep`'s target curve puts the >4 kHz content below the 24-bit render
-  noise floor, so the analyzer's per-band high correlation measurement is
-  noise-dominated there (measured −0.31 vs target −0.80). Broadband ρ passes;
-  real cluster files keep their HF around −80 dBFS where ρ is measurable.
-  If exact per-band HF correlation is needed for such a target, use match
-  mode on the actual file, which reproduces the measured (shallower) HF
-  profile instead of the idealized preset slope.
+- `pink_deep`'s target curve is too steep above 4 kHz for its original
+  high-band correlation target: uncorrelated mid-band energy leaking through
+  the analyzer's 4 kHz bandpass skirt dominates the reading, so even a fully
+  out-of-phase top measures about −0.44 (the v4 report reads −0.42 against
+  the −0.80 target, exactly the engine's own prediction; this is not a
+  noise-floor effect as an earlier revision of this note said). From v5 the
+  preset's target is −0.44, and the engine warns whenever a correlation
+  target is unreachable. Real cluster files keep their HF around −80 dBFS
+  where −0.8 is reachable; use match mode on the actual file for that.
 - Legacy brown deep lands ~+0.5–0.7 LU above its baseline (−18.0 vs −18.8):
   the FIR-shaped brown has a slightly lower crest factor than the old IIR
   path, so the −1 dBTP ceiling lets it sit marginally louder. Within the
