@@ -395,10 +395,9 @@ class TestBandCurvePresets(unittest.TestCase):
         self.assertAlmostEqual(g[0], 0.0, places=6)
         self.assertAlmostEqual(g[1] - g[0], -6.0, places=3)
 
-    def test_bands_preset_renders_and_expectations_use_source_bands(self):
+    def test_bands_preset_renders(self):
         from unittest import mock
         from app import BabyNoiseEngineOptimized
-        from match import _expectations
         entry = self._bands_entry()
         with mock.patch.dict('presets.PRESETS', {'unit_test_bands': entry}):
             e = BabyNoiseEngineOptimized(preset='unit_test_bands',
@@ -406,10 +405,7 @@ class TestBandCurvePresets(unittest.TestCase):
             self.assertEqual(e.mode, 'preset')
             self.assertEqual(e.preset_id, 'unit_test_bands')
             self.assertEqual(e.target_lufs, -16.0)
-            bands, lufs, *_ = _expectations(e, {'preset': 'unit_test_bands'})
-            self.assertEqual(bands, [(float(c), -40.0)
-                                     for c in THIRD_OCTAVE_CENTERS])
-            self.assertEqual(lufs, -16.0)
+            self.assertEqual(e.correlation, 0.3)
             with tempfile.TemporaryDirectory() as td:
                 p = os.path.join(td, 'b.flac')
                 e.generate_and_save_optimized(p)
@@ -542,8 +538,8 @@ class TestVariation(unittest.TestCase):
     def test_sample_variation_pure(self):
         from variation import sample_variation
         c = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
-        fn1, lufs1, corr1, cb1, _ = sample_variation('pink_classic_deep', 42, 0.5)
-        fn2, lufs2, corr2, cb2, _ = sample_variation('pink_classic_deep', 42, 0.5)
+        fn1, lufs1, corr1, cb1 = sample_variation('pink_classic_deep', 42, 0.5)
+        fn2, lufs2, corr2, cb2 = sample_variation('pink_classic_deep', 42, 0.5)
         np.testing.assert_allclose(fn1(c), fn2(c), atol=1e-12)
         self.assertEqual((lufs1, corr1, cb1), (lufs2, corr2, cb2))
         fn3, *_ = sample_variation('pink_classic_deep', 43, 0.5)
@@ -557,7 +553,7 @@ class TestVariation(unittest.TestCase):
         p = PRESETS['white_dark']
         base_fn, _, _ = apply_stored_correction(
             preset_gain_fn(p), load_corrections(CORRECTIONS_PATH))
-        fn, lufs, corr, cb, _ = sample_variation('white_dark', 42, 0.0)
+        fn, lufs, corr, cb = sample_variation('white_dark', 42, 0.0)
         np.testing.assert_allclose(fn(c), base_fn(c), atol=1e-9)
         self.assertEqual(lufs, p['lufs'])
         self.assertEqual(corr, p['correlation'])
@@ -582,7 +578,7 @@ class TestVariation(unittest.TestCase):
                     'brown_lounge', 'white_velvet'):
             env = FAMILY_ENVELOPES[pid.split('_')[0]]
             for seed in range(10):
-                _, lufs, corr, cb, _ = sample_variation(pid, seed, 1.0)
+                _, lufs, corr, cb = sample_variation(pid, seed, 1.0)
                 self.assertGreaterEqual(lufs, env['lufs'][0] - 1e-9)
                 self.assertLessEqual(lufs, env['lufs'][1] + 1e-9)
                 if PRESETS[pid].get('correlation_bands') is not None:
@@ -607,7 +603,7 @@ class TestVariation(unittest.TestCase):
                                   'white_airy', 'white_drift')]
         for pid in banded:
             for seed in range(20):
-                _, _, corr, cb, _ = sample_variation(pid, seed, 0.5)
+                _, _, corr, cb = sample_variation(pid, seed, 0.5)
                 self.assertIsNotNone(cb, pid)
                 self.assertGreaterEqual(corr, min(cb) - 1e-9, f'{pid} seed {seed}')
                 self.assertLessEqual(corr, max(cb) + 1e-9, f'{pid} seed {seed}')
@@ -647,9 +643,6 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
         # SpectralProcessor receives broadband 1.0, no bands
         self.assertFalse(e.spectral_processor._per_band)
         self.assertEqual(e.spectral_processor.rhos, [1.0, 1.0, 1.0])
-        # and the verifier gates the effective targets
-        self.assertIsNone(e.analysis_target['correlation_bands'])
-        self.assertEqual(e.analysis_target['correlation'], 1.0)
 
     def test_explicit_bands_beat_broadband(self):
         from app import BabyNoiseEngineOptimized
@@ -678,15 +671,9 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
             rho = np.corrcoef(x[:, 0], x[:, 1])[0, 1]
             self.assertAlmostEqual(rho, 0.0, delta=0.1)
 
-    def test_expectations_follow_overrides(self):
+    def test_override_applies_in_match_mode(self):
         from app import BabyNoiseEngineOptimized
-        from match import _expectations, target_from_result
-        e = BabyNoiseEngineOptimized(preset='pink_classic_deep', duration_str='15 sec',
-                                     correlation=1.0, seed=5)
-        _, lufs, corr, cb, _, _ = _expectations(e, {'preset': 'pink_classic_deep'})
-        self.assertEqual((corr, cb), (1.0, (1.0, 1.0, 1.0)))
-        self.assertEqual(lufs, -17.01)
-        # match mode: an honored override must not fail verification anymore
+        from match import target_from_result
         result = {
             'file': 'm.mp3',
             'loudness': {'lufs_integrated': -14.0},
@@ -696,27 +683,30 @@ class TestCorrelationOverrideSemantics(unittest.TestCase):
                                    for c in THIRD_OCTAVE_CENTERS],
         }
         e = BabyNoiseEngineOptimized(match_target=target_from_result(result),
+                                     duration_str='15 sec', seed=1)
+        self.assertEqual(tuple(e.correlation_bands), (0.6, 0.5, 0.4))
+        e = BabyNoiseEngineOptimized(match_target=target_from_result(result),
                                      duration_str='15 sec', correlation=0.9, seed=1)
-        _, _, corr, cb, slope, _ = _expectations(e, {})
-        self.assertEqual((corr, cb), (0.9, (0.9, 0.9, 0.9)))
-        self.assertEqual(slope, -6.0)
+        self.assertEqual(e.correlation, 0.9)
+        self.assertIsNone(e.correlation_bands)
+        self.assertEqual(e.spectral_processor.target_rhos, [0.9, 0.9, 0.9])
 
 
 class TestLufsOffsetComposition(unittest.TestCase):
-    """F6: every user-requested LUFS is analyzer-facing; render_lufs_offset
-    composes into the render target only."""
+    """A requested LUFS is what the file should measure (target_lufs_analyzer);
+    render_lufs_offset composes into the render target only."""
 
-    def test_lufs_override_is_analyzer_facing(self):
+    def test_lufs_override_is_what_the_file_measures(self):
         from app import BabyNoiseEngineOptimized
         e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='15 sec',
                                      target_lufs=-18.0, seed=5)
-        self.assertEqual(e.analysis_target['lufs'], -18.0)   # gate value
+        self.assertEqual(e.target_lufs_analyzer, -18.0)      # file measures
         self.assertAlmostEqual(e.target_lufs, -18.0 + 0.7)   # render value
 
     def test_default_lufs_carries_offset(self):
         from app import BabyNoiseEngineOptimized
         e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='15 sec', seed=5)
-        self.assertEqual(e.analysis_target['lufs'], -21.7)
+        self.assertEqual(e.target_lufs_analyzer, -21.7)
         self.assertAlmostEqual(e.target_lufs, -21.0)
 
     def test_offset_free_presets_unchanged(self):
@@ -724,7 +714,7 @@ class TestLufsOffsetComposition(unittest.TestCase):
         e = BabyNoiseEngineOptimized(preset='white_dark', duration_str='15 sec',
                                      target_lufs=-19.0, seed=5)
         self.assertEqual(e.target_lufs, -19.0)
-        self.assertEqual(e.analysis_target['lufs'], -19.0)
+        self.assertEqual(e.target_lufs_analyzer, -19.0)
 
 
 class TestVariationCustomPresets(unittest.TestCase):
@@ -751,8 +741,9 @@ class TestVariationCustomPresets(unittest.TestCase):
         from unittest import mock
         from variation import sample_variation
         with mock.patch.dict('presets.PRESETS', {'ocean': self._entry(family='brown')}):
-            _, _, _, _, bands = sample_variation('ocean', 1, 0.5)
-            self.assertEqual(len(bands), 31)
+            _, lufs, _, cb = sample_variation('ocean', 1, 0.5)
+            self.assertTrue(-21.0 <= lufs <= -12.5)
+            self.assertEqual(len(cb), 3)
 
     def test_family_inference_and_override(self):
         from presets import preset_entry_from_match
@@ -780,8 +771,10 @@ class TestVariationCustomPresets(unittest.TestCase):
         bands = [[c, -40.0] for c in THIRD_OCTAVE_CENTERS[:29]]  # 29 of 31
         entry = self._entry(bands=bands, family='pink')
         with mock.patch.dict('presets.PRESETS', {'partial_test': entry}):
-            _, _, _, _, exp = sample_variation('partial_test', 3, 0.5)
-            self.assertEqual(len(exp), 31)  # missing centers interpolated
+            fn, *_ = sample_variation('partial_test', 3, 0.5)
+            # the two missing band centers are still covered by the curve
+            self.assertTrue(np.isfinite(
+                fn(np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64))).all())
             with tempfile.TemporaryDirectory() as td:
                 e = BabyNoiseEngineOptimized(preset='partial_test',
                                              duration_str='15 sec', seed=3)
@@ -803,8 +796,8 @@ class TestVariationCustomPresets(unittest.TestCase):
         from presets import PRESETS
         from variation import sample_variation
         for pid in PRESETS:
-            _, l0, c0, _, _ = sample_variation(pid, 7, 0.0)
-            _, le, ce, _, _ = sample_variation(pid, 7, 1e-4)
+            _, l0, c0, _ = sample_variation(pid, 7, 0.0)
+            _, le, ce, _ = sample_variation(pid, 7, 1e-4)
             self.assertAlmostEqual(le, l0, delta=0.02, msg=pid)
             self.assertAlmostEqual(ce, c0, delta=0.02, msg=pid)
 
@@ -1040,134 +1033,16 @@ class TestCorrelationCalibrationReport(unittest.TestCase):
         from app import BabyNoiseEngineOptimized
         with _quiet():
             e = BabyNoiseEngineOptimized(preset='pink_deep', duration_str='15 sec')
-        pred = e.analysis_target['correlation_predicted']
+        pred = e.predicted_correlations
         self.assertEqual(len(pred), 4)  # broadband, low, mid, high
         self.assertAlmostEqual(pred[3], e.correlation_bands[2], delta=0.05)
 
 
-class TestVerifierGates(unittest.TestCase):
-    """Issue 2: per-band correlation is gated; nothing passes vacuously."""
-
-    @staticmethod
-    def _bands(level=-40.0):
-        return [(float(c), level) for c in THIRD_OCTAVE_CENTERS]
-
-    def _cmp(self, **kw):
-        from match import compare_results
-        args = dict(expected_bands=self._bands(), measured_bands=self._bands(),
-                    lufs_target=-14.0, lufs_measured=-14.0,
-                    corr_target=0.3, corr_measured=0.3)
-        args.update(kw)
-        return compare_results(**args)
-
-    def test_baseline_passes(self):
-        self.assertTrue(self._cmp()['ok'])
-
-    def test_per_band_correlation_is_gated(self):
-        good = self._cmp(corr_bands_target=(0.0, 0.0, -0.8),
-                         corr_bands_measured=(0.0, 0.01, -0.78))
-        self.assertTrue(good['ok'])
-        bad = self._cmp(corr_bands_target=(0.0, 0.0, -0.8),
-                        corr_bands_measured=(0.0, 0.0, -0.42))
-        self.assertFalse(bad['corr_bands_ok'])
-        self.assertFalse(bad['ok'])
-        self.assertEqual([r['ok'] for r in bad['corr_band_rows']],
-                         [True, True, False])
-
-    def test_band_below_floor_is_reported_not_gated(self):
-        """A band with no content above the floor reads noise (brown_abyss
-        high band: +0.59 measured vs +0.35) and must not fail the run."""
-        exp = [(float(c), -40.0 if c < 4000 else -120.0)
-               for c in THIRD_OCTAVE_CENTERS]
-        r = self._cmp(expected_bands=exp, measured_bands=exp,
-                      corr_bands_target=(0.35, 0.35, 0.35),
-                      corr_bands_measured=(0.35, 0.35, 0.59))
-        self.assertTrue(r['ok'])
-        self.assertIn('skipped', r['corr_band_rows'][2]['note'])
-
-    def test_no_overlapping_bands_fails(self):
-        meas = [(c * 1.07, -40.0) for c in THIRD_OCTAVE_CENTERS]
-        r = self._cmp(measured_bands=meas)
-        self.assertEqual(r['bands_compared'], 0)
-        self.assertFalse(r['bands_ok'])
-        self.assertFalse(r['ok'])
-
-    def test_center_formatting_is_tolerated(self):
-        meas = [(c + 1e-7, -40.0) for c in THIRD_OCTAVE_CENTERS]
-        r = self._cmp(measured_bands=meas)
-        self.assertEqual(r['bands_compared'], len(THIRD_OCTAVE_CENTERS))
-        self.assertTrue(r['ok'])
-
-    def test_missing_measurements_fail(self):
-        self.assertFalse(self._cmp(corr_measured=None)['ok'])
-        self.assertFalse(self._cmp(slope_target=-4.5, slope_measured=None)['ok'])
-        r = self._cmp(corr_bands_target=(0.0, 0.0, 0.0),
-                      corr_bands_measured=(0.0, None, 0.0))
-        self.assertFalse(r['ok'])
-
-    def test_report_renders_new_rows(self):
-        from match import format_report
-        r = self._cmp(corr_measured=None, corr_bands_target=(0.0, 0.0, -0.8),
-                      corr_bands_measured=(0.0, 0.0, -0.42))
-        text = format_report('t', r)
-        self.assertIn('high -0.42/-0.80 (FAIL)', text)
-        self.assertIn('not measured', text)
-        self.assertTrue(text.endswith('RESULT: FAIL'))
-
-
-class TestCorrectionLifecycle(unittest.TestCase):
-    """Issue 6: a correction reaches corrections.json only once a render
-    confirms it; analyzer and render are stubbed."""
+class TestStoredCorrections(unittest.TestCase):
+    """Corrections are read-only data: a render applies the stored correction
+    for its exact curve and records it in the file's metadata."""
 
     PRESET = 'white_dark'
-
-    def _analysis(self, bump_db=0.0):
-        from presets import PRESETS, preset_target_bands
-        p = PRESETS[self.PRESET]
-        bands = [{'center_hz': c, 'level_dbfs': l - 30.0 + (bump_db if c == 1000.0 else 0.0)}
-                 for c, l in preset_target_bands(p)]
-        rho = p['correlation']
-        return {'third_octave_bands': bands,
-                'loudness': {'lufs_integrated': p['lufs']},
-                'stereo_correlation': {'broadband': rho, 'low': rho, 'mid': rho, 'high': rho},
-                'spectral': {'slope_db_per_octave': p['measured_slope']}}
-
-    def _verify(self, analyses):
-        from unittest import mock
-        import app
-        import match
-        seq = iter(analyses)
-        with tempfile.TemporaryDirectory() as td:
-            path = os.path.join(td, 'corrections.json')
-            with mock.patch.object(app, 'CORRECTIONS_PATH', path), \
-                    mock.patch.object(match, 'require_analyzer', lambda: None), \
-                    mock.patch.object(match, '_render', lambda engine, p: None), \
-                    mock.patch.object(match, 'run_analyzer', lambda p: next(seq)), \
-                    _quiet():
-                report = match.verify_engine_kwargs(out_dir=td, preset=self.PRESET)
-            stored = None
-            if os.path.exists(path):
-                with open(path, encoding='utf-8') as fh:
-                    stored = json.load(fh)
-        return report, stored
-
-    def test_passing_run_stores_nothing(self):
-        report, stored = self._verify([self._analysis()])
-        self.assertTrue(report['ok'])
-        self.assertIsNone(stored)
-
-    def test_unconfirmed_correction_is_not_stored(self):
-        report, stored = self._verify([self._analysis(4.0)] * 3)
-        self.assertFalse(report['ok'])
-        self.assertIsNone(stored)
-
-    def test_confirmed_correction_is_stored(self):
-        report, stored = self._verify([self._analysis(4.0), self._analysis()])
-        self.assertTrue(report['ok'])
-        self.assertEqual(len(stored), 1)
-        entry = next(iter(stored.values()))
-        delta_1k = entry['deltas'][entry['centers'].index(1000.0)]
-        self.assertAlmostEqual(delta_1k, 4.0, delta=0.01)
 
     def test_engine_uses_the_store_it_is_given(self):
         from app import BabyNoiseEngineOptimized
@@ -1183,11 +1058,28 @@ class TestCorrectionLifecycle(unittest.TestCase):
                                              corrections=store)
         self.assertIsNone(plain.correction_tag)
         self.assertTrue(fixed.correction_tag.startswith(fp + ':'))
+        # the correction changes the shaping curve: 1 dB hot -> 1 dB down
+        f = np.array([100.0, 3000.0])
+        base = preset_gain_fn(PRESETS[self.PRESET])
+        np.testing.assert_allclose(
+            fixed.spectral_processor.gain_db_fn(f) - base(f), -1.0, atol=0.05)
+        np.testing.assert_allclose(plain.spectral_processor.gain_db_fn(f), base(f))
+
+    def test_shipped_corrections_all_belong_to_a_preset(self):
+        """Nothing writes corrections.json any more, so every entry must
+        match a catalog curve - an orphan would never be applied."""
+        from app import CORRECTIONS_PATH
+        from spectrum import curve_fingerprint, load_corrections
+        from presets import PRESETS, preset_gain_fn
+        store = load_corrections(CORRECTIONS_PATH)
+        fingerprints = {curve_fingerprint(preset_gain_fn(p)) for p in PRESETS.values()}
+        self.assertTrue(store)
+        self.assertEqual(set(store) - fingerprints, set())
 
 
 class TestCliAndFileContract(unittest.TestCase):
-    """Issues 4/5 + file contract: exit codes, seed in name and metadata,
-    exact length, no partial files."""
+    """Exit codes and the file contract: seed in name and metadata, exact
+    length, no partial files."""
 
     def _main(self, argv):
         import app
@@ -1198,21 +1090,8 @@ class TestCliAndFileContract(unittest.TestCase):
         self.assertEqual(self._main(['--preset', 'does_not_exist']), 2)
         self.assertEqual(self._main(['--duration', 'soon']), 2)
         self.assertEqual(self._main(['--duration', '2 hours and a bit']), 2)
-
-    def test_verify_exit_codes(self):
-        from unittest import mock
-        import match
-        for ok, code in ((True, 0), (False, 1)):
-            with mock.patch.object(match, 'verify_engine_kwargs',
-                                   lambda **kw: {'ok': ok}):
-                self.assertEqual(self._main(['--verify', '--preset', 'white_dark']), code)
-
-    def test_verify_without_analyzer_exits_2(self):
-        from unittest import mock
-        import match
-        with mock.patch.object(match, 'ANALYZER_PY', None), \
-                mock.patch.object(match, 'ANALYZER_SCRIPT', None):
-            self.assertEqual(self._main(['--verify', '--preset', 'white_dark']), 2)
+        self.assertEqual(self._main(['--save-preset', 'brown_x']), 2)  # needs --match
+        self.assertEqual(self._main(['--slope', '-6', '--vary', '0.5']), 2)
 
     def test_default_filename_metadata_and_length(self):
         import soundfile as sf

@@ -57,5 +57,3 @@ instance/
 # Logs
 *.log
 
-# Baseline renders are regenerable
-outputs/verify_*.flac

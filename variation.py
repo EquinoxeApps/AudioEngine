@@ -5,9 +5,8 @@
 and stereo correlation - by amounts scaled with ``vary`` in [0, 1], so one
 preset can render a portfolio of measurably distinct products. Draws come
 from a deterministic sub-stream hashed from the render seed (never from the
-audio RNG, so the noise stream is untouched), and the sampled target is
-reconstructable without rendering: the engine calls ``sample_variation`` and
-keeps the result in ``engine.analysis_target``, which the verifier reads.
+audio RNG, so the noise stream is untouched), and ``sample_variation`` is a
+pure function: the sampled target is reconstructable without rendering.
 
 Composition order (critical): base preset curve -> stored correction from
 corrections.json -> perturbation. Varied curves inherit the base calibration
@@ -26,8 +25,7 @@ import os
 import numpy as np
 
 from envelopes import FAMILY_ENVELOPES
-from spectrum import (THIRD_OCTAVE_CENTERS, load_corrections,
-                      apply_stored_correction)
+from spectrum import load_corrections, apply_stored_correction
 
 CORRECTIONS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 'corrections.json')
@@ -158,18 +156,20 @@ def sample_variation(preset_id, seed, vary, corrections=None):
     corrections: correction store to compose the base preset's stored
     correction from; defaults to corrections.json.
 
-    Returns (curve_fn, lufs, corr, corr_bands, expected_bands):
+    Returns (curve_fn, lufs, corr, corr_bands):
       curve_fn:      base preset curve + stored correction + perturbation
                      (dB, 0 dB-anchored at 1 kHz)
-      lufs:          analyzer-facing loudness target (envelope-clamped)
+      lufs:          loudness target the file should measure
+                     (envelope-clamped)
       corr:          broadband rho target (derived from the per-band targets
                      by energy weighting when the preset has per-band
                      structure; sampled independently otherwise)
       corr_bands:    (low, mid, high) rho targets, or None if the preset
                      carries no per-band structure
-      expected_bands: sampled curve as 1/3-octave band levels [(hz, level)]
-    At vary = 0 the base target is returned exactly (all clamps are
-    idempotent for in-envelope presets).
+    At vary = 0 loudness and correlation are the base values exactly, and
+    the curve is the base curve except where a band-curve preset's
+    codec-floor ceiling (a straight line across each floored run) sits
+    below it. The engine does not call this at vary = 0.
     """
     from presets import PRESETS, preset_gain_fn
 
@@ -281,24 +281,4 @@ def sample_variation(preset_id, seed, vary, corrections=None):
         corr = min(max(p.get('correlation', 0.0) + corr_deltas[0], -1.0), 1.0)
         corr = min(max(corr, env['corr'][0]), env['corr'][1])
 
-    centers = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
-    if 'bands' in p:
-        # Absolute source scale (keeps floor-cap semantics identical to the
-        # base preset's verification): source level + perturbation delta,
-        # except capped bands, which stay at the source ceiling. Canonical
-        # centers missing from a partial custom band list are interpolated
-        # from the source levels (log-f/dB) - the same interpolation
-        # curve_from_bands renders with - so partial lists work everywhere.
-        src_c = np.array(sorted(src_levels))
-        src_l = np.array([src_levels[c] for c in src_c])
-        base_levels = np.interp(np.log10(centers), np.log10(src_c), src_l)
-        delta = curve_fn(centers) - base_fn(centers)
-        levels = base_levels + delta
-        for i, c in enumerate(centers):
-            if float(c) in cap_set:
-                levels[i] = base_levels[i]
-    else:
-        levels = curve_fn(centers) + 10.0 * np.log10(centers / 1000.0)
-    expected_bands = list(zip(centers.tolist(), levels.tolist()))
-
-    return curve_fn, lufs, corr, corr_bands, expected_bands
+    return curve_fn, lufs, corr, corr_bands

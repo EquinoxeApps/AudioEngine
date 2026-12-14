@@ -34,7 +34,7 @@ from datetime import date
 
 import numpy as np
 
-from presets import PRESETS, preset_target_bands, clamp_preset_lufs
+from presets import PRESETS, clamp_preset_lufs
 
 # The competitor corpus: one analyzer JSON per family, by filename.
 CORPUS_FILES = {

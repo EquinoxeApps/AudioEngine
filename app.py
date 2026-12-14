@@ -21,8 +21,7 @@ import os
 import re
 
 from spectrum import (SpectrumSpec, SpectralProcessor, curve_fingerprint,
-                      load_corrections, apply_stored_correction,
-                      THIRD_OCTAVE_CENTERS)
+                      load_corrections, apply_stored_correction)
 
 CORRECTIONS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'corrections.json')
 
@@ -33,14 +32,6 @@ NOISE_PRESET_ALIASES = {
     'pink': 'pink_textbook',
     'brown': 'brown_standard',
 }
-
-
-def _spec_target_bands(spec, sample_rate):
-    """Expected 1/3-octave band levels for a SpectrumSpec: the PSD response
-    plus the band-bandwidth tilt (relative, 0 dB-anchored at 1 kHz)."""
-    centers = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
-    levels = spec.gain_db(centers, sample_rate) + 10.0 * np.log10(centers / 1000.0)
-    return list(zip(centers.tolist(), levels.tolist()))
 
 
 def stable_seed(s: str) -> int:
@@ -301,8 +292,6 @@ class BabyNoiseEngineOptimized:
         corr = correlation
         corr_bands = correlation_bands
         render_lufs_offset = 0.0
-        expected_bands = None
-        slope_target = None
 
         if match_target is None and preset is None and spec is None:
             # Bare noise family: alias to its preset and render in preset mode
@@ -326,8 +315,9 @@ class BabyNoiseEngineOptimized:
                 f"{ident}|{duration_str}|{sample_rate}|{bit_depth}")
         self.rng = np.random.default_rng(self.base_seed)
 
-        # Closed-loop correction store: the file by default; verification
-        # passes a working copy so unconfirmed corrections never reach disk.
+        # Spectral correction store: corrections.json by default (a caller
+        # may pass its own dict). The corrections were learned by the retired
+        # closed-loop verification; they are applied, never written, here.
         store = corrections if corrections is not None \
             else load_corrections(CORRECTIONS_PATH)
         correction_fp = None  # fingerprint whose stored correction is applied
@@ -341,8 +331,6 @@ class BabyNoiseEngineOptimized:
             if corr_bands is None:
                 corr_bands = match_target.correlation_bands
             self.match_name = match_target.name
-            expected_bands = match_target.source_bands
-            slope_target = match_target.slope
         elif preset is not None:
             from presets import PRESETS, preset_gain_fn
             if preset not in PRESETS:
@@ -353,16 +341,17 @@ class BabyNoiseEngineOptimized:
             self.preset_id = preset
             # The noise family follows the preset (metadata, filenames)
             self.noise_type = preset.split('_')[0]
-            # render_lufs_offset compensates the analyzer-vs-engine meter bias
-            # seen on extreme sub-heavy content; it composes into the render
-            # target only, never into the analyzer-facing gate value.
+            # render_lufs_offset compensates the meter bias seen on extreme
+            # sub-heavy content (an external BS.1770 meter reads such a file
+            # lower than this engine's meter): the render targets
+            # lufs + offset so the file measures the preset's lufs.
             render_lufs_offset = p.get('render_lufs_offset', 0.0)
             if self.vary > 0:
                 # Seeded variation: sample_variation composes the stored
                 # correction FIRST, then the perturbation; varied curves get
                 # no stored corrections of their own (skipped below).
-                from variation import sample_variation, predict_fitted_slope
-                gain_fn, v_lufs, v_corr, v_corr_bands, expected_bands = \
+                from variation import sample_variation
+                gain_fn, v_lufs, v_corr, v_corr_bands = \
                     sample_variation(preset, self.base_seed, self.vary,
                                      corrections=store)
                 base_fp = curve_fingerprint(preset_gain_fn(p))
@@ -373,9 +362,6 @@ class BabyNoiseEngineOptimized:
                     corr = v_corr
                 if corr_bands is None:
                     corr_bands = v_corr_bands
-                # The slope gate checks the predicted analyzer fit of the
-                # sampled curve (no stored correction is composed in vary mode).
-                slope_target = predict_fitted_slope(gain_fn)
             else:
                 gain_fn = preset_gain_fn(p)
                 lufs_default = p['lufs']
@@ -383,25 +369,11 @@ class BabyNoiseEngineOptimized:
                     corr = p.get('correlation', 0.0)
                 if corr_bands is None:
                     corr_bands = p.get('correlation_bands')
-                # Presets are tuned so the *render* measures this slope, so
-                # the slope check is always enforced for presets.
-                slope_target = p.get('measured_slope')
-                if 'bands' in p:
-                    # Band-curve preset: the source measurement is the target,
-                    # exactly as in match mode.
-                    expected_bands = [(float(c), float(l)) for c, l in p['bands']]
-                else:
-                    expected_bands = _spec_target_bands(p['spec'], self.sample_rate)
         else:  # spec
             self.mode = 'spec'
             gain_fn = spec.gain_db
             if corr is None:
                 corr = 0.0
-            expected_bands = _spec_target_bands(spec, self.sample_rate)
-            # For raw spec mode, the fitted-slope check is only meaningful
-            # for a clean power law
-            if spec.lowpass_knee_hz is None and not spec.band_boosts:
-                slope_target = spec.slope_db_per_octave
 
         # An explicit broadband correlation overrides any per-band structure
         # coming from the preset / match target / variation - SpectralProcessor
@@ -422,9 +394,9 @@ class BabyNoiseEngineOptimized:
         self.correlation = corr if corr is not None else 0.0
         self.correlation_bands = corr_bands
 
-        # Every user-requested LUFS (--lufs / API target_lufs) is
-        # analyzer-facing: the engine renders at (requested + render_lufs_offset)
-        # and verification gates the requested value. One composition point.
+        # A requested LUFS (--lufs / API target_lufs) is what the file should
+        # measure (target_lufs_analyzer); the engine renders at
+        # requested + render_lufs_offset. One composition point.
         self.render_lufs_offset = render_lufs_offset
         self.target_lufs_analyzer = target_lufs if target_lufs is not None else lufs_default
         self.target_lufs = self.target_lufs_analyzer + render_lufs_offset
@@ -448,17 +420,6 @@ class BabyNoiseEngineOptimized:
                 f"{correction_fp}:"
                 f"{hashlib.sha256(deltas.encode('utf-8')).hexdigest()[:8]}")
 
-        # The analyzer-facing expectation for this exact configuration,
-        # resolved once here; match.py's verifier reads it instead of
-        # re-deriving targets per mode.
-        self.analysis_target = {
-            'bands': expected_bands,
-            'lufs': self.target_lufs_analyzer,
-            'correlation': self.correlation,
-            'correlation_bands': self.correlation_bands,
-            'slope': slope_target,
-        }
-
         # --- Basic sizing ---------------------------------------------------
         self.total_samples = int(self.duration_seconds * self.sample_rate)
         self.chunk_samples = int(self.CHUNK_DURATION * self.sample_rate)
@@ -477,10 +438,9 @@ class BabyNoiseEngineOptimized:
             self.sample_rate, gain_fn,
             correlation=self.correlation,
             correlation_bands=self.correlation_bands)
-        # What the shaper predicts the analyzer will read (broadband, low,
-        # mid, high) - differs from the targets when one is unreachable.
-        self.analysis_target['correlation_predicted'] = \
-            self.spectral_processor.predicted_correlations
+        # What the shaper predicts a correlation meter will read (broadband,
+        # low, mid, high) - differs from the targets when one is unreachable.
+        self.predicted_correlations = self.spectral_processor.predicted_correlations
 
         # Set by the render: loudness actually reached, and a human-readable
         # note when the true-peak guard held the gain below the target.
@@ -1040,10 +1000,6 @@ def _build_arg_parser():
                    help='with --save-preset: explicit variation family '
                         '(default: the id prefix if it names a family, else '
                         'inferred from the target slope)')
-    # Verification
-    p.add_argument('--verify', action='store_true',
-                   help='closed-loop check: render 300 s, analyze, report vs target, '
-                        'apply up to two correction passes if needed')
     return p
 
 
@@ -1059,9 +1015,8 @@ def _parse_band_boosts(items):
 
 
 def main(argv=None):
-    """CLI entry point. Returns the process exit code: 0 on success (or a
-    passing --verify), 1 when a render or verification fails, 2 for invalid
-    arguments."""
+    """CLI entry point. Returns the process exit code: 0 on success, 1 when
+    a render fails (out of memory, file error), 2 for invalid arguments."""
     args = _build_arg_parser().parse_args(argv)
 
     if args.list_presets:
@@ -1125,19 +1080,6 @@ def main(argv=None):
             noise_type = args.noise or 'white'
         else:
             noise_type = args.noise or 'pink'
-
-        if args.verify:
-            from match import verify_engine_kwargs, AnalyzerNotConfigured
-            try:
-                report = verify_engine_kwargs(
-                    noise_type=noise_type,
-                    stereo_width=args.stereo_width, correlation=args.correlation,
-                    target_lufs=args.lufs, seed=args.seed, vary=args.vary,
-                    **engine_kwargs)
-            except AnalyzerNotConfigured as e:
-                print(f"error: {e}")
-                return 2
-            return 0 if report['ok'] else 1
 
         filename = render_noise(
             noise_type=noise_type,

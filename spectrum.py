@@ -333,7 +333,9 @@ def combine_curves(*fns):
 
 
 # ---------------------------------------------------------------------------
-# Correction store (closed-loop verification feedback)
+# Correction store: per-curve spectral corrections learned by the retired
+# closed-loop verification. Read-only now - renders apply them, nothing
+# writes them.
 # ---------------------------------------------------------------------------
 
 def curve_fingerprint(gain_db_fn, extra=""):
@@ -351,12 +353,6 @@ def load_corrections(path):
         return {}
     with open(path, 'r', encoding='utf-8') as fh:
         return json.load(fh)
-
-
-def save_corrections(path, store):
-    import json
-    with open(path, 'w', encoding='utf-8') as fh:
-        json.dump(store, fh, indent=1)
 
 
 def apply_stored_correction(gain_db_fn, store):

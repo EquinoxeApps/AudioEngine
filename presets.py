@@ -270,22 +270,6 @@ def preset_gain_fn(entry):
     return entry['spec'].gain_db
 
 
-def preset_target_bands(entry):
-    """The preset's expected 1/3-octave band levels [(center_hz, level)].
-
-    For band-curve entries these are the source measurements (absolute
-    dBFS); for spec entries they are computed from the parametric response
-    (relative, 0 dB-anchored at 1 kHz) plus the band-bandwidth tilt.
-    """
-    import numpy as np
-    from spectrum import THIRD_OCTAVE_CENTERS
-    if 'bands' in entry:
-        return [(float(c), float(l)) for c, l in entry['bands']]
-    centers = np.array(THIRD_OCTAVE_CENTERS, dtype=np.float64)
-    levels = entry['spec'].gain_db(centers) + 10.0 * np.log10(centers / 1000.0)
-    return list(zip(centers.tolist(), levels.tolist()))
-
-
 # ---------------------------------------------------------------------------
 # Custom presets (presets_custom.json, e.g. from --save-preset)
 # ---------------------------------------------------------------------------
