@@ -36,6 +36,9 @@ CORR_BAND_EDGES = (250.0, 4000.0)  # low < 250 <= mid < 4000 <= high
 # ceiling ("at most this level"), never as a target to chase.
 FLOOR_DB = -90.0
 
+# Level used for a band reported as silent (-inf dBFS), far below the floor.
+SILENT_BAND_DB = -200.0
+
 # Infrasonic high-pass for band-derived curves (curve_from_bands). Below the
 # lowest measured band (20 Hz) a flat-extrapolated band curve plus the
 # -3 dB/oct PSD tilt would pile inaudible energy into the sub-20 Hz region
@@ -86,8 +89,18 @@ class SpectrumSpec:
         if self.plateau_hz is not None and not (5.0 <= self.plateau_hz <= 2000.0):
             raise ValueError(f"plateau_hz out of range: {self.plateau_hz}")
         if self.lowpass_knee_hz is not None:
+            if not (np.isfinite(self.lowpass_knee_hz) and self.lowpass_knee_hz > 0):
+                raise ValueError(
+                    f"lowpass_knee_hz must be a positive frequency, got {self.lowpass_knee_hz}")
             if not (2 <= int(self.lowpass_order) <= 8):
                 raise ValueError(f"lowpass_order must be 2-8, got {self.lowpass_order}")
+        for boost in self.band_boosts:
+            f0, boost_db, q = boost
+            if not (np.isfinite(f0) and f0 > 0 and np.isfinite(boost_db)
+                    and np.isfinite(q) and q > 0):
+                raise ValueError(
+                    "band boost needs a positive frequency, a finite gain and "
+                    f"a positive Q, got {tuple(boost)}")
         if not (0.0 <= self.hp_hz <= 100.0):
             raise ValueError(f"hp_hz out of range: {self.hp_hz}")
 
@@ -220,6 +233,14 @@ def curve_from_bands(bands, floor_db=FLOOR_DB, anchor_hz=_REFERENCE_HZ,
             pts.append((float(b["center_hz"]), float(b["level_dbfs"])))
         else:
             pts.append((float(b[0]), float(b[1])))
+    for c, l in pts:
+        if not (np.isfinite(c) and c > 0):
+            raise ValueError(f"Band center must be a positive frequency, got {c}")
+        if np.isnan(l) or l == np.inf:
+            raise ValueError(f"Band level at {c:g} Hz is not a number: {l}")
+    # A silent band (-inf dBFS) is a floor band like any other; keep it finite
+    # so it cannot poison the interpolation of its neighbours.
+    pts = [(c, l if l != -np.inf else SILENT_BAND_DB) for c, l in pts]
     pts.sort()
 
     anchors = [(c, l) for c, l in pts if l > floor_db]
@@ -546,6 +567,9 @@ class SpectralProcessor:
         g = self.gain_db_fn(np.maximum(freqs, 1e-6))
         H = 10.0 ** (g / 20.0)
         H[0] = 0.0  # hard DC block
+        if not np.all(np.isfinite(H)):
+            raise ValueError("The gain curve is not finite at every frequency; "
+                             "check the spectrum parameters or band levels")
 
         # Cross-fade the per-band targets into one correlation profile, then
         # derive both source weights from it. Cross-fading the weights

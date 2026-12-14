@@ -6,6 +6,7 @@ A web interface for generating high-quality noise for sleep and focus
 
 import os
 import uuid
+import hmac
 import random
 import threading
 import time
@@ -85,11 +86,12 @@ def generate_noise_worker(task_id):
                 if task_id in tasks:
                     tasks[task_id].progress = percent
 
-        # Generate unique filename
+        # Unique filename: the task id part keeps two identical requests
+        # started in the same second from writing the same file.
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         base = task.preset or task.noise_type
         vary_tag = f"_vary{int(round(task.vary * 100))}" if task.vary > 0 else ""
-        filename = f"{base}_{task.duration_minutes}min{vary_tag}_seed{task.seed}_{timestamp}.flac"
+        filename = f"{base}_{task.duration_minutes}min{vary_tag}_seed{task.seed}_{timestamp}_{task_id[:8]}.flac"
         filepath = os.path.join(OUTPUTS_DIR, filename)
 
         # Create engine and generate
@@ -300,7 +302,9 @@ def download_file(filename):
 @app.route('/cleanup', methods=['POST'])
 def cleanup_old_files():
     """Clean up old generated files (admin endpoint, requires CLEANUP_TOKEN)"""
-    if not ADMIN_TOKEN or request.headers.get('X-Admin-Token') != ADMIN_TOKEN:
+    supplied = request.headers.get('X-Admin-Token') or ''
+    if not ADMIN_TOKEN or not hmac.compare_digest(
+            supplied.encode('utf-8'), ADMIN_TOKEN.encode('utf-8')):
         return jsonify({'error': 'Forbidden'}), 403
     # Remove files older than 1 hour
     cutoff = time.time() - 3600

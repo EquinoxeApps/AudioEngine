@@ -69,6 +69,15 @@ class TestSpectrumSpec(unittest.TestCase):
         with self.assertRaises(ValueError):
             SpectrumSpec(hp_hz=500.0)
 
+    def test_values_that_give_a_non_finite_curve_are_rejected(self):
+        for kw in ({'lowpass_knee_hz': 0.0}, {'lowpass_knee_hz': -2000.0},
+                   {'lowpass_knee_hz': float('nan')},
+                   {'band_boosts': [(432.0, 2.5, 0.0)]},
+                   {'band_boosts': [(0.0, 2.5, 1.0)]},
+                   {'band_boosts': [(432.0, float('inf'), 1.0)]}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                SpectrumSpec(slope_db_per_octave=-3.0, **kw)
+
     def test_positive_slope_allowed(self):
         spec = SpectrumSpec(slope_db_per_octave=1.5, hp_hz=0.0)  # competitor outlier
         g = spec.gain_db(np.array([500.0, 1000.0, 2000.0]))
@@ -106,6 +115,26 @@ class TestCurveFromBands(unittest.TestCase):
         levels = [-100.0] * len(THIRD_OCTAVE_CENTERS)
         with self.assertRaises(ValueError):
             curve_from_bands(self._bands(levels))
+
+    def test_silent_band_is_a_floor_band_and_bad_levels_are_rejected(self):
+        """A band reported as -inf dBFS is a ceiling like any floored band; it
+        must not turn its neighbours into NaN. NaN / +inf levels are errors."""
+        levels = [-40.0] * len(THIRD_OCTAVE_CENTERS)
+        silent = list(levels)
+        silent[-5] = float('-inf')            # 8 kHz
+        floored = list(levels)
+        floored[-5] = -120.0
+        f = np.array(THIRD_OCTAVE_CENTERS)
+        g = curve_from_bands(self._bands(silent))(f)
+        self.assertTrue(np.all(np.isfinite(g)))
+        ref = curve_from_bands(self._bands(floored))(f)
+        keep = (f < 5000.0) | (f > 12500.0)   # away from the silent band
+        np.testing.assert_allclose(g[keep], ref[keep], atol=0.5)
+        for bad in (float('nan'), float('inf')):
+            broken = list(levels)
+            broken[10] = bad
+            with self.assertRaises(ValueError):
+                curve_from_bands(self._bands(broken))
 
     def test_correction_curve_composes(self):
         base = SpectrumSpec(slope_db_per_octave=-3.0, hp_hz=0.0).gain_db
@@ -227,6 +256,10 @@ class TestAnalyzerCorrBandWeights(unittest.TestCase):
 
 
 class TestSpectralProcessor(unittest.TestCase):
+    def test_non_finite_curve_is_an_input_error(self):
+        with self.assertRaises(ValueError):
+            SpectralProcessor(48000, lambda f: np.full(np.shape(f), np.nan))
+
     def test_chunk_seam_continuity(self):
         """Chunked processing is sample-identical to one-shot processing."""
         spec = SpectrumSpec(slope_db_per_octave=-8.0, plateau_hz=80.0,
@@ -696,18 +729,36 @@ class TestLufsOffsetComposition(unittest.TestCase):
     """A requested LUFS is what the file should measure (target_lufs_analyzer);
     render_lufs_offset composes into the render target only."""
 
+    def _with_offset_preset(self):
+        """A preset carrying an offset (no built-in has one since v6)."""
+        from unittest import mock
+        from presets import PRESETS
+        entry = dict(PRESETS['brown_analog'], render_lufs_offset=0.7)
+        return mock.patch.dict('presets.PRESETS', {'brown_offset_test': entry})
+
     def test_lufs_override_is_what_the_file_measures(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='15 sec',
-                                     target_lufs=-18.0, seed=5)
+        with self._with_offset_preset():
+            e = BabyNoiseEngineOptimized(preset='brown_offset_test', duration_str='15 sec',
+                                         target_lufs=-18.0, seed=5)
         self.assertEqual(e.target_lufs_analyzer, -18.0)      # file measures
         self.assertAlmostEqual(e.target_lufs, -18.0 + 0.7)   # render value
 
     def test_default_lufs_carries_offset(self):
         from app import BabyNoiseEngineOptimized
-        e = BabyNoiseEngineOptimized(preset='brown_analog', duration_str='15 sec', seed=5)
+        with self._with_offset_preset():
+            e = BabyNoiseEngineOptimized(preset='brown_offset_test', duration_str='15 sec',
+                                         seed=5)
         self.assertEqual(e.target_lufs_analyzer, -21.7)
         self.assertAlmostEqual(e.target_lufs, -21.0)
+
+    def test_no_builtin_preset_carries_an_offset(self):
+        """v6: with the standard K-weighting the files measure their target
+        (brown_analog's +0.7 was mostly the engine's own meter error)."""
+        from presets import PRESETS, load_custom_presets
+        custom = load_custom_presets()
+        self.assertEqual([p for p in PRESETS if p not in custom
+                          and PRESETS[p].get('render_lufs_offset')], [])
 
     def test_offset_free_presets_unchanged(self):
         from app import BabyNoiseEngineOptimized
@@ -783,6 +834,24 @@ class TestVariationCustomPresets(unittest.TestCase):
                                              duration_str='15 sec', seed=3, vary=0.5)
                 e.generate_and_save_optimized(os.path.join(td, 'pv.flac'))
 
+    def test_slope_clamp_never_moves_base(self):
+        """A preset filed under a family whose slope envelope it sits outside
+        is perturbed around its own slope, not dragged to the envelope."""
+        from unittest import mock
+        from presets import PRESETS, preset_gain_fn
+        from variation import sample_variation, predict_fitted_slope
+        from envelopes import FAMILY_ENVELOPES
+        entry = self._entry(bands=PRESETS['brown_depths']['bands'], family='white')
+        base = preset_gain_fn(entry)
+        base_slope = predict_fitted_slope(base)
+        self.assertLess(base_slope, FAMILY_ENVELOPES['white']['slope'][0])  # outside
+        f = np.array([50.0, 100.0, 1000.0, 4000.0])
+        with mock.patch.dict('presets.PRESETS', {'white_myfind': entry}):
+            for seed in (1, 2, 3):
+                fn, _, _, _ = sample_variation('white_myfind', seed, 0.01, corrections={})
+                np.testing.assert_allclose(fn(f), base(f), atol=0.5)
+                self.assertAlmostEqual(predict_fitted_slope(fn), base_slope, delta=0.1)
+
     def test_lufs_clamp_never_moves_base(self):
         """F5: below-floor presets keep their base LUFS at any vary > 0."""
         from variation import sample_variation
@@ -842,6 +911,44 @@ class TestLookaheadLimiter(unittest.TestCase):
         np.testing.assert_allclose((peaks * g)[~under], cfg.threshold_linear)
 
 
+    def test_release_is_slow_and_attack_is_fast(self):
+        """v6: after a dip the gain recovers with the 50 ms release, not the
+        0.5 ms attack (v5 used the attack coefficient for both)."""
+        from app import LookaheadLimiter, LimiterConfig
+        cfg = LimiterConfig(threshold_db=-1.0)
+        target = np.ones(12000)
+        target[1000:1240] = 0.5
+        env = LookaheadLimiter(cfg)._apply_envelope_vectorized(target)
+        step = 1.0 - 1.0 / np.e                       # 63 % of the way
+        attack = int(np.argmax(env[1000:] <= 1.0 - step * 0.5))
+        low = env[1239]
+        release = int(np.argmax(env[1240:] >= low + step * (1.0 - low)))
+        self.assertAlmostEqual(attack, 0.5e-3 * cfg.sample_rate, delta=2)
+        self.assertAlmostEqual(release, 50e-3 * cfg.sample_rate, delta=5)
+        self.assertTrue(np.all(env <= 1.0))
+        self.assertTrue(np.all(env[1000:1240] >= 0.5))
+
+    def test_envelope_matches_the_per_sample_rule_for_any_block_split(self):
+        from app import LookaheadLimiter, LimiterConfig
+        cfg = LimiterConfig(threshold_db=-1.0)
+        rng = np.random.default_rng(0)
+        target = np.minimum(1.0, 0.6 + 0.5 * np.abs(rng.standard_normal(600)))
+        target = np.repeat(target, 37)[:20000]
+        target[:3000] = 1.0
+        expected = np.empty(len(target))
+        y = 1.0
+        for n, x in enumerate(target):
+            c = cfg.attack_coeff if x < y else cfg.release_coeff
+            y = (1.0 - c) * x + c * y
+            expected[n] = y
+        whole = LookaheadLimiter(cfg)._apply_envelope_vectorized(target)
+        np.testing.assert_allclose(whole, expected, rtol=0, atol=1e-12)
+        lim = LookaheadLimiter(cfg)
+        pieces = np.concatenate([lim._apply_envelope_vectorized(part)
+                                 for part in np.array_split(target, 13)])
+        np.testing.assert_array_equal(pieces, whole)
+
+
 class TestFadesAndDuration(unittest.TestCase):
     """F7: true 5 s fades (global sample position) + minimum duration."""
 
@@ -895,6 +1002,28 @@ class TestLufsMeter(unittest.TestCase):
         hop = e.lufs_state['hop_samples']
         expected = (30 * e.chunk_samples - win) // hop + 1
         self.assertEqual(len(e.lufs_state['ungated_powers']), expected)
+
+    def test_k_weighting_matches_bs1770(self):
+        """v6: the standard's 48 kHz filter. A 1 kHz stereo sine at -23 dBFS
+        reads -23.0 LUFS (EBU Tech 3341, case 1); 100 Hz and 50 Hz read 1.83
+        and 4.64 LU lower (the K curve: +0.70, -1.13 and -3.94 dB)."""
+        from app import BabyNoiseEngineOptimized
+        with _quiet():
+            e = BabyNoiseEngineOptimized(spec=SpectrumSpec(slope_db_per_octave=-3.0),
+                                         duration_str='30 sec', seed=1)
+        t = np.arange(10 * e.sample_rate) / e.sample_rate
+        readings = {}
+        for hz in (1000.0, 100.0, 50.0):
+            e.filter_states = {}
+            e._init_lufs_state()
+            tone = 10 ** (-23.0 / 20.0) * np.sin(2 * np.pi * hz * t)
+            stereo = np.column_stack([tone, tone])
+            for i in range(0, len(stereo), e.chunk_samples):
+                e.update_lufs_measurement(stereo[i:i + e.chunk_samples])
+            readings[hz] = e.calculate_final_lufs()
+        self.assertAlmostEqual(readings[1000.0], -23.0, delta=0.05)
+        self.assertAlmostEqual(readings[100.0] - readings[1000.0], -1.83, delta=0.05)
+        self.assertAlmostEqual(readings[50.0] - readings[1000.0], -4.64, delta=0.05)
 
     def test_non_48k_sample_rate_raises(self):
         from app import BabyNoiseEngineOptimized
@@ -1092,6 +1221,39 @@ class TestCliAndFileContract(unittest.TestCase):
         self.assertEqual(self._main(['--duration', '2 hours and a bit']), 2)
         self.assertEqual(self._main(['--save-preset', 'brown_x']), 2)  # needs --match
         self.assertEqual(self._main(['--slope', '-6', '--vary', '0.5']), 2)
+        # values that used to crash after the whole analysis pass
+        self.assertEqual(self._main(['--slope', '-3', '--band-boost', '432:2.5:0',
+                                     '--duration', '15 s']), 2)
+        self.assertEqual(self._main(['--slope', '-3', '--lowpass-knee', '0',
+                                     '--duration', '15 s']), 2)
+
+    def test_unprintable_match_name_does_not_fail_the_command(self):
+        """A match entry named with a character the console code page lacks
+        (U+29F8, as in the corpus) used to end in 'Input error', exit 2."""
+        import contextlib
+        import io
+        from unittest import mock
+        import app
+        result = {
+            'file': 'ADHD\u29f8ADD Relief.mp3',
+            'loudness': {'lufs_integrated': -14.0},
+            'stereo_correlation': {'broadband': 0.5, 'low': 0.5, 'mid': 0.5, 'high': 0.5},
+            'spectral': {'slope_db_per_octave': -6.0},
+            'third_octave_bands': [{'center_hz': c, 'level_dbfs': -40.0}
+                                   for c in THIRD_OCTAVE_CENTERS],
+        }
+        fd, path = tempfile.mkstemp(suffix='.json')
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(result, fh)
+        self.addCleanup(os.unlink, path)
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding='cp1252')   # strict by default
+        with contextlib.redirect_stdout(console), \
+                mock.patch.object(app, 'render_noise', return_value='x.flac'):
+            code = app.main(['--match', path])
+        console.flush()
+        self.assertEqual(code, 0)
+        self.assertIn(b'Match target: ADHD?ADD Relief.mp3', raw.getvalue())
 
     def test_default_filename_metadata_and_length(self):
         import soundfile as sf
@@ -1117,7 +1279,7 @@ class TestCliAndFileContract(unittest.TestCase):
                     comment = tags['COMMENT'][0]
                     self.assertIn('Seed: 77', comment)
                     self.assertIn('Correction: ', comment)  # pink_thick has one
-                    self.assertEqual(tags['ENCODER'][0], 'AudioEngine v5.0')
+                    self.assertEqual(tags['ENCODER'][0], 'AudioEngine v6.0')
                     self.assertNotIn('DATE', tags)
             finally:
                 os.chdir(cwd)
@@ -1319,11 +1481,27 @@ class TestWebWorker(_WebCase):
         self.assertEqual(task.status, 'complete')
         self.assertEqual(task.progress, 100)
         self.assertRegex(task.filename,
-                         r'^white_dark_5min_vary30_seed7_\d{8}_\d{6}\.flac$')
+                         r'^white_dark_5min_vary30_seed7_\d{8}_\d{6}_[0-9a-f]{8}\.flac$')
         self.assertEqual(os.path.basename(seen['path']), task.filename)
         self.assertEqual(task.warning, 'held below target')
         self.assertEqual((seen['preset'], seen['seed'], seen['vary'],
                           seen['duration_str']), ('white_dark', 7, 0.3, '5 mins'))
+
+    def test_identical_requests_get_different_files(self):
+        """Same preset, duration and seed in the same second must not share
+        an output path (two renders may run at once)."""
+        class FakeEngine:
+            render_warning = None
+
+            def __init__(self, **kw):
+                pass
+
+            def generate_and_save_optimized(self, path, progress_callback):
+                pass
+
+        names = {self._run(FakeEngine, preset='pink_deep', duration_minutes=15,
+                           seed=7).filename for _ in range(5)}
+        self.assertEqual(len(names), 5)
 
     def test_failed_render_reports_a_generic_error(self):
         class BrokenEngine:

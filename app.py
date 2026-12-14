@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 from spectrum import (SpectrumSpec, SpectralProcessor, curve_fingerprint,
                       load_corrections, apply_stored_correction)
@@ -152,63 +153,53 @@ class LookaheadLimiter:
         return gains
 
     def _apply_envelope_vectorized(self, gain_reductions: np.ndarray) -> np.ndarray:
-        """Attack/release envelope smoothing via segment-wise vectorized IIR filtering"""
-        # Initialize previous envelope if needed
+        """Attack/release smoothing of the gain target.
+
+        One-pole follower y[n] = x[n] + c * (y[n-1] - x[n]): c is the attack
+        coefficient while the target is below the envelope (the gain must
+        fall, fast) and the release coefficient otherwise (the gain may rise,
+        slowly). The choice depends on the running envelope, so the target is
+        filtered in runs - each run uses one coefficient up to the first
+        sample where the other one applies. The result depends only on the
+        samples so far, never on how the stream is cut into blocks.
+        """
         if not hasattr(self, 'prev_envelope'):
             self.prev_envelope = 1.0
 
-        # Prepare gain reductions with previous value prepended
-        extended_gains = np.concatenate(([self.prev_envelope], gain_reductions))
+        x = np.asarray(gain_reductions, dtype=np.float64)
+        n = len(x)
+        envelope = np.empty(n, dtype=np.float64)
+        y = float(self.prev_envelope)
 
-        # Detect attack vs release (comparing each sample to previous)
-        is_attacking = extended_gains[1:] < extended_gains[:-1]
+        if n and y == 1.0 and x.min() >= 1.0:
+            # Nothing to limit and fully recovered: unity gain throughout
+            envelope.fill(1.0)
+            return envelope.astype(gain_reductions.dtype, copy=False)
 
-        # Find where attack/release state changes
-        state_changes = np.where(np.diff(np.concatenate(([False], is_attacking))))[0]
-
-        # Add start and end indices
-        segment_bounds = np.concatenate(([0], state_changes, [len(gain_reductions)]))
-
-        # Process each segment with vectorized filter
-        envelope = np.empty_like(gain_reductions)
-        prev_val = self.prev_envelope
-
-        for i in range(len(segment_bounds) - 1):
-            start_idx = segment_bounds[i]
-            end_idx = segment_bounds[i + 1]
-
-            if start_idx >= end_idx:
-                continue
-
-            segment = gain_reductions[start_idx:end_idx]
-
-            # Attack when the envelope must FALL to reach this segment's target
-            # (fast, prevents overshoot); release when it can rise (smooth recovery).
-            # NOTE: comparing the target to the current envelope (prev_val), not
-            # to the previous target sample - a constant target below the envelope
-            # is still an attack condition.
-            if segment[0] < prev_val:
-                coeff = self.config.attack_coeff
+        i = 0
+        span = 256
+        while i < n:
+            attack = x[i] < y
+            coeff = self.config.attack_coeff if attack else self.config.release_coeff
+            seg_x = x[i:i + span]
+            # y[n] = (1 - coeff) * x[n] + coeff * y[n-1], continuing from y
+            seg, _ = signal.lfilter([1.0 - coeff], [1.0, -coeff], seg_x,
+                                    zi=[coeff * y])
+            before = np.concatenate(([y], seg[:-1]))   # envelope each sample sees
+            other = (seg_x >= before) if attack else (seg_x < before)
+            other[0] = False                           # this run starts here
+            if other.any():
+                k = int(np.argmax(other))              # first sample of the next run
+                span = min(max(2 * k, 32), 65536)
             else:
-                coeff = self.config.release_coeff
+                k = len(seg_x)
+                span = min(span * 4, 65536)
+            envelope[i:i + k] = seg[:k]
+            y = float(seg[k - 1])
+            i += k
 
-            # Vectorized IIR filter: y[n] = (1-coeff)*x[n] + coeff*y[n-1]
-            # Using lfilter for true vectorization
-            b = np.array([1.0 - coeff])
-            a = np.array([1.0, -coeff])
-
-            # Set initial conditions based on previous value
-            zi = signal.lfilter_zi(b, a) * prev_val
-
-            # Apply filter
-            segment_envelope, zf = signal.lfilter(b, a, segment, zi=zi)
-            envelope[start_idx:end_idx] = segment_envelope
-
-            # Update previous value for next segment
-            prev_val = segment_envelope[-1] if len(segment_envelope) > 0 else prev_val
-
-        self.prev_envelope = envelope[-1] if len(envelope) > 0 else self.prev_envelope
-        return envelope
+        self.prev_envelope = y
+        return envelope.astype(gain_reductions.dtype, copy=False)
 
     def reset(self) -> None:
         """Reset limiter state"""
@@ -341,10 +332,9 @@ class BabyNoiseEngineOptimized:
             self.preset_id = preset
             # The noise family follows the preset (metadata, filenames)
             self.noise_type = preset.split('_')[0]
-            # render_lufs_offset compensates the meter bias seen on extreme
-            # sub-heavy content (an external BS.1770 meter reads such a file
-            # lower than this engine's meter): the render targets
-            # lufs + offset so the file measures the preset's lufs.
+            # render_lufs_offset (optional; no built-in preset carries one
+            # since v6): the render targets lufs + offset, for a preset whose
+            # file is known to measure that far from the engine's own meter.
             render_lufs_offset = p.get('render_lufs_offset', 0.0)
             if self.vary > 0:
                 # Seeded variation: sample_variation composes the stored
@@ -399,6 +389,8 @@ class BabyNoiseEngineOptimized:
         # requested + render_lufs_offset. One composition point.
         self.render_lufs_offset = render_lufs_offset
         self.target_lufs_analyzer = target_lufs if target_lufs is not None else lufs_default
+        if not np.isfinite(self.target_lufs_analyzer):
+            raise ValueError(f"The loudness target must be a number, got {self.target_lufs_analyzer}")
         self.target_lufs = self.target_lufs_analyzer + render_lufs_offset
 
         # Apply a stored closed-loop correction for this exact curve, if present.
@@ -428,10 +420,12 @@ class BabyNoiseEngineOptimized:
         self.filter_states = {}
 
         # K-weighting filters for LUFS
-        self.lufs_pre_b = np.array([1.53260026327012, -2.65041135748730, 1.16904917595255])
-        self.lufs_pre_a = np.array([1.0, -1.66375098226575, 0.71265752994786])
+        # (ITU-R BS.1770-4, Annex 1, Tables 1 and 2: the 48 kHz coefficients
+        # of the shelving pre-filter and the RLB high-pass)
+        self.lufs_pre_b = np.array([1.53512485958697, -2.69169618940638, 1.19839281085285])
+        self.lufs_pre_a = np.array([1.0, -1.69065929318241, 0.73248077421585])
         self.lufs_rlb_b = np.array([1.0, -2.0, 1.0])
-        self.lufs_rlb_a = np.array([1.0, -1.98998479513207, 0.98999499812227])
+        self.lufs_rlb_a = np.array([1.0, -1.99004745483398, 0.99007225036621])
 
         # The streamed spectral shaper + correlation blender
         self.spectral_processor = SpectralProcessor(
@@ -906,7 +900,7 @@ class BabyNoiseEngineOptimized:
             if self.correction_tag:
                 comment += f', Correction: {self.correction_tag}'
             audio_file['COMMENT'] = comment
-            audio_file['ENCODER'] = 'AudioEngine v5.0'
+            audio_file['ENCODER'] = 'AudioEngine v6.0'
             audio_file.save()
             print("Metadata embedded successfully!")
         except ImportError:
@@ -1017,6 +1011,16 @@ def _parse_band_boosts(items):
 def main(argv=None):
     """CLI entry point. Returns the process exit code: 0 on success, 1 when
     a render fails (out of memory, file error), 2 for invalid arguments."""
+    # Match-target and preset names come from analysed file names and can hold
+    # characters the console code page cannot encode (Windows cp1252 when
+    # output is redirected). Print a placeholder instead of failing.
+    reconfigure = getattr(sys.stdout, 'reconfigure', None)
+    if reconfigure is not None:
+        try:
+            reconfigure(errors='replace')
+        except (ValueError, OSError):
+            pass
+
     args = _build_arg_parser().parse_args(argv)
 
     if args.list_presets:

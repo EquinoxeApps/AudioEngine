@@ -223,8 +223,7 @@ PRESETS.update({
         'correlation': 1.0,
         'correlation_bands': [1.0, 1.0, 1.0],
         'measured_slope': -11.41,
-        'render_lufs_offset': 0.7,
-        'description': 'Mono, textbook-clean power law (measures ~-11.4 dB/oct) (source master measures -20.0 LUFS; the true-peak ceiling lands this high-crest mono spectrum at -21.7, rendered +0.7 LU hotter to offset meter bias)',
+        'description': 'Mono, textbook-clean power law (measures ~-11.4 dB/oct) (source master measures -20.0 LUFS; the true-peak ceiling lands this high-crest mono spectrum at -21.7)',
     },
     'brown_layered': {
         'bands': [[20.0, -27.56], [25.0, -27.73], [31.5, -27.63], [40.0, -28.25], [50.0, -28.74], [63.0, -29.78], [80.0, -30.66], [100.0, -31.66], [125.0, -32.64], [160.0, -34.45], [200.0, -36.47], [250.0, -38.36], [315.0, -40.17], [400.0, -41.92], [500.0, -43.66], [630.0, -45.19], [800.0, -48.05], [1000.0, -50.98], [1250.0, -54.75], [1600.0, -60.22], [2000.0, -66.75], [2500.0, -70.86], [3150.0, -72.84], [4000.0, -74.44], [5000.0, -75.78], [6300.0, -76.82], [8000.0, -77.61], [10000.0, -78.14], [12500.0, -78.45], [16000.0, -79.47], [20000.0, -83.17]],

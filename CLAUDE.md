@@ -30,7 +30,7 @@ AudioEngine/
 ├── mine_presets.py       # Dev tool: cluster the competitor corpus, write the mining report, emit presets / envelopes
 ├── corrections.json      # Stored spectral corrections, keyed by curve fingerprint (read-only data)
 ├── presets_custom.json   # User-saved presets - gitignored; created by the first --save-preset
-├── test_engine.py        # unittest suite (105 tests)
+├── test_engine.py        # unittest suite (115 tests)
 ├── web_app.py            # Flask app
 ├── templates/index.html  # Web UI
 ├── requirements.txt      # Dependency pins
@@ -70,7 +70,7 @@ constructor and renders in two passes (`generate_and_save_optimized`):
 5. **Fades.** 5-second squared fade-in and fade-out by global sample
    position, applied identically in both passes.
 6. **Pass 1 - measure.** BS.1770-4 integrated loudness of the faded signal
-   (K-weighting biquads hard-coded for 48 kHz; 400 ms windows, 100 ms hop;
+   (the standard's 48 kHz K-weighting coefficients; 400 ms windows, 100 ms hop;
    absolute gate -70 LUFS, relative gate -10 LU; channel energies summed)
    and its sample peak. Renders longer than 20 min measure only the first
    10 min (the noise is stationary). Progress 0-50 %.
@@ -86,7 +86,10 @@ constructor and renders in two passes (`generate_and_save_optimized`):
    limiter: 4x-oversampled peak detection (`resample_poly`, 81-tap
    Kaiser(5) kernel), 5 ms lookahead, 0.5 ms attack, 50 ms release, ceiling
    `peak_limit_dbfs` = -1 dBTP. Unity gain below the ceiling, exactly
-   ceiling/peak above it (no knee). Output is clipped to +-1; the limiter's
+   ceiling/peak above it (no knee). The gain follows that target with a
+   one-pole envelope: attack while the target is below the envelope,
+   release otherwise, decided per sample (so the result does not depend on
+   block boundaries). Output is clipped to +-1; the limiter's
    5 ms (240-sample) delay is trimmed from the start and flushed at the
    end, so the file is exactly `int(duration x 48000)` samples. Progress
    50-100 %.
@@ -97,7 +100,7 @@ constructor and renders in two passes (`generate_and_save_optimized`):
 10. **Tags** (needs mutagen; skipped with a warning without it):
     `TITLE` (preset id, match name or "<Family> Noise"),
     `ALBUM` "Focus & Sleep Sounds", `ARTIST` "AudioEngine",
-    `GENRE` "Ambient", `ENCODER` "AudioEngine v5.0", and
+    `GENRE` "Ambient", `ENCODER` "AudioEngine v6.0", and
     `COMMENT` = `Duration: <min> min, LUFS: <achieved>, Peak limit: -1.0 dBTP,
     Type: <family>, Mode: <mode>, Seed: <seed>[, Preset: <id>][, Match:
     <name>][, Vary: 0.30][, Correction: <fingerprint>:<hash>]`.
@@ -115,8 +118,8 @@ Output is stationary by construction.
 |---|---|---|
 | `slope_db_per_octave` | -18 to +2 (0) | Broadband PSD slope, pivot 1 kHz |
 | `plateau_hz` | 5-2000 Hz or None | Below it the response is flat at the slope's level there; None = slope continues to the high-pass |
-| `lowpass_knee_hz`, `lowpass_order` | Hz or None, 2-8 (4) | Butterworth-magnitude high-frequency roll-off |
-| `band_boosts` | list of `(freq_hz, gain_db, q)` | Exact RBJ peaking-biquad magnitude responses |
+| `lowpass_knee_hz`, `lowpass_order` | Hz > 0 or None, 2-8 (4) | Butterworth-magnitude high-frequency roll-off |
+| `band_boosts` | list of `(freq_hz, gain_db, q)`, freq and q > 0 | Exact RBJ peaking-biquad magnitude responses |
 | `hp_hz`, `hp_order` | 0-100 Hz (8), (2) | Butterworth-magnitude infrasonic high-pass |
 
 `spec.gain_db(freqs)` is the sum of those terms, re-anchored to 0 dB at
@@ -208,8 +211,8 @@ The CLI picks the mode as `--match` > `--preset` > `--slope` > `--noise`
 
 - `--lufs` / `target_lufs`: the loudness the file should measure
   (`engine.target_lufs_analyzer`). The engine renders at
-  `lufs + render_lufs_offset` (`engine.target_lufs`; only `brown_analog`
-  has an offset, +0.7).
+  `lufs + render_lufs_offset` (`engine.target_lufs`). The offset is an
+  optional preset field; no built-in preset carries one since v6.
 - `--correlation` / `correlation`: one broadband rho in [-1, 1]. It
   **clears** per-band targets from the preset, match target or variation
   (unless the API caller also passes `correlation_bands`).
@@ -284,9 +287,13 @@ Notes:
   (white_velvet -27, brown_lounge -28).
 - § LUFS set below the source's because the true-peak ceiling caps these
   high-crest spectra (`LUFS_ACHIEVABLE` in `mine_presets.py`):
-  pink_thick -13.0 -> -13.7, brown_analog -20.0 -> -21.7. brown_analog also
-  carries `render_lufs_offset` +0.7 to compensate the analyzer-vs-engine
-  meter bias on extreme sub-heavy content.
+  pink_thick -13.0 -> -13.7, brown_analog -20.0 -> -21.7. Until v6
+  brown_analog also carried `render_lufs_offset` +0.7; with the standard
+  K-weighting its file measures -21.7 without one.
+- white_rumble's -12.96 target is above what the ceiling allows: every
+  render is held below it and says so in `render_warning` (about -13.7 at
+  5 min, about -14.6 for renders over 20 min). pink_textbook is held about
+  0.2 LU below its -14.0 on renders over 20 min. No other preset is held.
 - pink_deep's high band is -0.44: what a fully out-of-phase top measures on
   a curve that steep (the cluster's -0.8 is unreachable there).
 - Stored corrections exist (in `corrections.json`) for pink_classic_deep,
@@ -351,8 +358,12 @@ distinct products, each inside the envelope of what succeeds in the corpus.
     broadband-rho envelope (not widened - white_classic at 0.0 can only
     get more correlated).
 - Slope envelope: the tilt is clamped so the predicted fitted slope stays
-  inside the family's corpus slope bounds (first-order clamp plus up to 3
-  refinement iterations; best-effort, not re-checked after the last step).
+  inside the family's corpus slope bounds, widened to include the preset's
+  own predicted slope (first-order clamp plus up to 3 refinement
+  iterations; best-effort, not re-checked after the last step). All 24
+  built-ins sit inside their family's bounds, so the widening only matters
+  for a custom preset filed under a family it does not resemble: it is
+  varied around its own slope instead of being dragged to the envelope.
   Slope prediction mirrors the analyzer: PSD-domain fit, 40 Hz-16 kHz, 24
   bins/decade, codec-knee backoff.
 - Family: the entry's `family` field, else the id prefix, else
@@ -405,6 +416,8 @@ python app.py --match <analysis.json> [--match-index N | --match-file <substring
   values drive the render; the broadband value is only carried into a
   saved preset.
 - Bands at or below -90 dBFS are ceilings, never chased (codec/noise floor).
+  A band written as `-Infinity` (silent) counts as one; `NaN` or `Infinity`
+  is an input error.
 - Target name = the entry's `file` basename. The default seed hashes it, so
   two entries with the same basename share a default seed. The default
   output filename uses the noise family (`white_noise_...` unless
@@ -506,7 +519,7 @@ and Google Fonts from CDNs.
 | `/progress/<task_id>` | GET | Task JSON (progress, status, filename, error, warning) |
 | `/progress-stream/<task_id>` | GET | SSE, one event every 0.5 s |
 | `/download/<filename>` | GET | Sends a finished `.flac` from `outputs/` (basename only; anything else, including an in-progress `.flac.part`, is 404) |
-| `/cleanup` | POST | Needs `X-Admin-Token` = `CLEANUP_TOKEN` env var (disabled if unset); deletes `outputs/` files older than 1 h and finished tasks older than 1 h (pending or running tasks are kept) |
+| `/cleanup` | POST | Needs `X-Admin-Token` = `CLEANUP_TOKEN` env var (disabled if unset; compared in constant time); deletes `outputs/` files older than 1 h and finished tasks older than 1 h (pending or running tasks are kept) |
 
 - No LUFS, match, spec, per-band correlation or save-preset on the web.
 - A missing seed (empty or `'random'`) is **random**, not the CLI's
@@ -515,7 +528,9 @@ and Google Fonts from CDNs.
   filename and the metadata show the same value.
 - The download card describes the finished task (its preset/family and
   duration), not the current form values.
-- Output: `outputs/<preset or family>_<N>min[_vary<NN>]_seed<seed>_<YYYYmmdd_HHMMSS>.flac`.
+- Output: `outputs/<preset or family>_<N>min[_vary<NN>]_seed<seed>_<YYYYmmdd_HHMMSS>_<task id, first 8 hex>.flac`.
+  The task id part keeps two identical requests started in the same second
+  from writing the same file.
 - Tasks live in memory (lost on restart); finished tasks are reaped after
   1 h on the next `/generate`. Render errors show only "Generation failed
   unexpectedly"; the traceback goes to the server log.
@@ -549,9 +564,10 @@ None instead of raising on invalid input.
 .venv/Scripts/python -m unittest test_engine -v
 ```
 
-105 tests in 32 classes; file I/O goes to temp directories. Covered:
-SpectrumSpec curves,
-`curve_from_bands` (round trip, floor caps, too few bands, corrections),
+115 tests in 32 classes; file I/O goes to temp directories. Covered:
+SpectrumSpec curves and rejection of values that give a non-finite curve,
+`curve_from_bands` (round trip, floor caps, too few bands, corrections,
+silent and non-numeric bands),
 the infrasonic high-pass, codec-floor ceilings, |H|^4 analyzer band
 weights, chunk-seam continuity, determinism (identical bytes per seed),
 noise-family aliases (and TypeError for removed kwargs), correlation
@@ -560,12 +576,14 @@ semantics, blend power preservation, calibration reporting, band-curve and
 custom presets (LUFS clamp, save/load, id validation, refresh), the
 deduper criterion, `--vary` (incl. custom presets), `render_lufs_offset`
 composition, match JSON parsing, stored corrections (applied from the
-given store; every shipped entry belongs to a preset), the limiter, fades and minimum duration, the LUFS meter (hop
-count, non-48 kHz error), loudness reporting, duration parsing, the CLI
-exit codes and file contract (seed in name and metadata, exact length, no
-partial files), and the web app through Flask's test client with the
+given store; every shipped entry belongs to a preset), the limiter
+(true-peak ceiling, attack and release times, block-split independence),
+fades and minimum duration, the LUFS meter (hop count, K-weighting against
+BS.1770 reference tones, non-48 kHz error), loudness reporting, duration
+parsing, the CLI exit codes and file contract (seed in name and metadata,
+exact length, no partial files, unprintable match names), and the web app through Flask's test client with the
 render thread stubbed: request validation, seed masking, the 429 limit,
-the worker's filename/warning/error handling, progress + SSE, preset
+the worker's filename (unique per task)/warning/error handling, progress + SSE, preset
 listing, download filtering and `/cleanup`. Also `mine_presets` corpus
 lookup. The browser-side JavaScript is untested.
 
@@ -603,8 +621,8 @@ redirect the envelopes into `envelopes.py`).
 - The spectral shaper is pure numpy/scipy FFT math - fully deterministic.
 - Render versions: v3 is commit `473245a`, v4 is commit `d69d2ee` (the
   `render-v3` / `render-v4` tags exist only in the original local clone,
-  not on GitHub). The FLAC `ENCODER` tag records the version
-  ("AudioEngine v5.0"):
+  not on GitHub), v5 is commit `6b81cce`. The FLAC `ENCODER` tag records
+  the version ("AudioEngine v6.0"):
   - **v4 differs from v3 for the same seed**: infrasonic HP on band curves,
     run-local codec-floor caps, |H|^4 analyzer mirror, meter/fade fixes.
   - **v5 differs from v4 for the same seed**: power-preserving stereo blend
@@ -616,6 +634,15 @@ redirect the envelopes into `envelopes.py`).
     `corrections.json` was migrated analytically so the corrected presets
     keep their v4 band levels (within 0.01 dB by the engine's own model);
     v5 was not re-verified against the analyzer.
+  - **v6 differs from v5 for the same seed**: the loudness meter uses the
+    BS.1770-4 K-weighting coefficients (v5's constants were close but not
+    the standard's, so files sat between 0.27 LU below and 0.34 LU above
+    their target on a standard meter); the limiter releases in 50 ms
+    (v5 recovered with the 0.5 ms attack coefficient); brown_analog lost
+    its `render_lufs_offset`. Checked with ffmpeg's BS.1770 meter on 300 s
+    renders of all 24 presets (seed 7): every v6 file reads 0.03 LU below
+    its target and peaks at or below -1.00 dBTP, except white_rumble, which
+    the ceiling holds 0.7 LU below target in both versions.
 
 ## Known gaps
 

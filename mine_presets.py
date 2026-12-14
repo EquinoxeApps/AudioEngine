@@ -139,17 +139,18 @@ PROPOSED = {
 
 # Post-verification loudness adjustments: id -> dict overriding the emitted
 # 'lufs' (+ optional 'render_lufs_offset'), with 'note' appended to the
-# description. Two mechanisms, found by the 300 s closed-loop gate:
+# description. Found by the 300 s closed-loop gate:
 # - true-peak ceiling: the pass-1 gain safety caps how loud these high-crest
 #   spectra can render, below the source master's LUFS.
-# - render_lufs_offset: the analyzer reads extreme sub-heavy content ~0.7 LU
-#   below the engine's internal meter; the render targets 'lufs' + offset so
-#   the analyzer-facing 'lufs' is what the file actually measures.
+# - render_lufs_offset (optional, no entry uses it): renders at 'lufs' +
+#   offset. brown_analog carried +0.7 until v6; about half of that was the
+#   engine's own K-weighting error, fixed in v6, and with the standard
+#   coefficients the file measures its 'lufs' without an offset (checked
+#   with ffmpeg's BS.1770 meter).
 LUFS_ACHIEVABLE = {
-    'brown_analog': {'lufs': -21.7, 'render_lufs_offset': 0.7,
+    'brown_analog': {'lufs': -21.7,
                      'note': 'source master measures -20.0 LUFS; the true-peak '
-                             'ceiling lands this high-crest mono spectrum at -21.7, '
-                             'rendered +0.7 LU hotter to offset meter bias'},
+                             'ceiling lands this high-crest mono spectrum at -21.7'},
     'pink_thick': {'lufs': -13.7,
                    'note': 'source master measures -13.0 LUFS; the true-peak '
                            'ceiling lands this deep spectrum at -13.7'},

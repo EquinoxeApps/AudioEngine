@@ -246,7 +246,13 @@ def sample_variation(preset_id, seed, vary, corrections=None):
     # Family-envelope clamp: the predicted fit is linear in the tilt up to
     # knee-detection drift, so clamp first-order then iterate to land
     # strictly inside the envelope.
+    # Like the LUFS clamp below, the bounds widen to include the preset's own
+    # slope: a preset filed under a family whose envelope it sits outside (a
+    # custom preset, or a built-in at the envelope's edge) is perturbed
+    # around its own slope instead of being dragged to the envelope.
     env_lo, env_hi = env['slope']
+    base_slope = predict_fitted_slope(base_fn)
+    env_lo, env_hi = min(env_lo, base_slope), max(env_hi, base_slope)
     slope0 = predict_fitted_slope(lambda f: shaped(f, tilt=0.0))
     tilt = min(max(tilt_raw, env_lo - slope0), env_hi - slope0)
     for _ in range(3):
