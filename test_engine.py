@@ -1324,14 +1324,251 @@ class TestCustomPresetRefresh(unittest.TestCase):
                 presets.refresh_custom_presets()  # back to the real file
 
 
-class TestWebRequestValidation(unittest.TestCase):
-    def test_non_json_body_is_a_400(self):
+class _WebCase(unittest.TestCase):
+    """Flask test client with an empty task table; no render thread starts."""
+
+    def setUp(self):
         import web_app
-        client = web_app.app.test_client()
-        r = client.post('/generate', data='not json', content_type='text/plain')
+        self.web = web_app
+        self.client = web_app.app.test_client()
+        web_app.tasks.clear()
+        self.addCleanup(web_app.tasks.clear)
+
+    def _generate(self, **body):
+        """POST /generate with the render thread stubbed out."""
+        from unittest import mock
+        with mock.patch.object(self.web.threading, 'Thread') as thread:
+            r = self.client.post('/generate', json=body)
+        return r, thread
+
+    def _task(self, status='pending', age_s=0, **kw):
+        from datetime import datetime, timedelta
+        import uuid
+        tid = str(uuid.uuid4())
+        task = self.web.GenerationTask(tid, kw.pop('noise_type', 'pink'),
+                                       kw.pop('duration_minutes', 1),
+                                       kw.pop('seed', 7), **kw)
+        task.status = status
+        task.created_at = datetime.now() - timedelta(seconds=age_s)
+        self.web.tasks[tid] = task
+        return tid
+
+
+class TestWebRequestValidation(_WebCase):
+    def test_non_json_body_is_a_400(self):
+        r = self.client.post('/generate', data='not json', content_type='text/plain')
         self.assertEqual(r.status_code, 400)
-        r = client.post('/generate', json=['a', 'list'])
+        r = self.client.post('/generate', json=['a', 'list'])
         self.assertEqual(r.status_code, 400)
+
+    def test_invalid_fields_are_400_and_start_nothing(self):
+        for body in ({'duration': 0}, {'duration': 721}, {'duration': 'soon'},
+                     {'preset': 'does_not_exist'}, {'noise_type': 'green'},
+                     {'seed': 'abc'}, {'correlation': 2}, {'correlation': 'wide'},
+                     {'vary': 1.5}, {'vary': 'lots'}):
+            r, thread = self._generate(**body)
+            self.assertEqual(r.status_code, 400, msg=str(body))
+            thread.assert_not_called()
+        self.assertEqual(self.web.tasks, {})
+
+    def test_valid_request_starts_one_task(self):
+        r, thread = self._generate(preset='pink_deep', duration=15, seed=42,
+                                   correlation=0.25, vary=0.3)
+        self.assertEqual(r.status_code, 200)
+        thread.assert_called_once()
+        task = self.web.tasks[r.get_json()['task_id']]
+        self.assertEqual((task.preset, task.noise_type, task.duration_minutes,
+                          task.seed, task.correlation, task.vary),
+                         ('pink_deep', 'pink', 15, 42, 0.25, 0.3))
+
+    def test_seed_is_reported_as_the_engine_uses_it(self):
+        """The engine masks seeds to 31 bits; the response, the task and
+        therefore the filename carry that same effective value."""
+        from app import BabyNoiseEngineOptimized
+        for requested in (-1, 2 ** 31 + 5, 12345):
+            with _quiet():
+                effective = BabyNoiseEngineOptimized(
+                    noise_type='pink', duration_str='15 sec', seed=requested).base_seed
+            self.web.tasks.clear()
+            r, _ = self._generate(noise_type='pink', seed=requested)
+            self.assertEqual(r.get_json()['seed'], effective, msg=str(requested))
+            self.assertEqual(self.web.tasks[r.get_json()['task_id']].seed, effective)
+
+    def test_missing_seed_is_random_and_in_range(self):
+        for seed in (None, '', 'random'):
+            self.web.tasks.clear()
+            r, _ = self._generate(noise_type='pink', seed=seed)
+            self.assertTrue(0 <= r.get_json()['seed'] <= 0x7FFFFFFF)
+
+    def test_busy_server_answers_429(self):
+        limit = self.web.MAX_CONCURRENT_GENERATIONS
+        for _ in range(limit):
+            r, _t = self._generate(noise_type='pink')
+            self.assertEqual(r.status_code, 200)
+        r, thread = self._generate(noise_type='pink')
+        self.assertEqual(r.status_code, 429)
+        thread.assert_not_called()
+        self.assertEqual(len(self.web.tasks), limit)
+
+
+class TestWebWorker(_WebCase):
+    def _run(self, engine_cls, **task_kw):
+        from unittest import mock
+        tid = self._task(**task_kw)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(self.web, 'OUTPUTS_DIR', td), \
+                mock.patch.object(self.web, 'BabyNoiseEngineOptimized', engine_cls), \
+                mock.patch.object(self.web.traceback, 'print_exc'), _quiet():
+            self.web.generate_noise_worker(tid)
+        return self.web.tasks[tid]
+
+    def test_completed_task_names_the_file_and_carries_the_warning(self):
+        seen = {}
+
+        class FakeEngine:
+            render_warning = 'held below target'
+
+            def __init__(self, **kw):
+                seen.update(kw)
+
+            def generate_and_save_optimized(self, path, progress_callback):
+                seen['path'] = path
+                progress_callback('Generating', 80)
+
+        task = self._run(FakeEngine, noise_type='white', preset='white_dark',
+                         duration_minutes=5, seed=7, vary=0.3)
+        self.assertEqual(task.status, 'complete')
+        self.assertEqual(task.progress, 100)
+        self.assertRegex(task.filename,
+                         r'^white_dark_5min_vary30_seed7_\d{8}_\d{6}\.flac$')
+        self.assertEqual(os.path.basename(seen['path']), task.filename)
+        self.assertEqual(task.warning, 'held below target')
+        self.assertEqual((seen['preset'], seen['seed'], seen['vary'],
+                          seen['duration_str']), ('white_dark', 7, 0.3, '5 mins'))
+
+    def test_failed_render_reports_a_generic_error(self):
+        class BrokenEngine:
+            def __init__(self, **kw):
+                raise RuntimeError('secret internal detail')
+
+        task = self._run(BrokenEngine)
+        self.assertEqual(task.status, 'error')
+        self.assertEqual(task.error_message, 'Generation failed unexpectedly')
+        self.assertIsNone(task.filename)
+
+
+class TestWebProgressAndDownload(_WebCase):
+    def test_progress_routes(self):
+        self.assertEqual(self.client.get('/progress/nope').status_code, 404)
+        tid = self._task(status='complete')
+        r = self.client.get(f'/progress/{tid}')
+        self.assertEqual(r.get_json()['status'], 'complete')
+        # the stream sends the final state once and ends
+        body = self.client.get(f'/progress-stream/{tid}').get_data(as_text=True)
+        self.assertEqual(body.count('data: '), 1)
+        self.assertEqual(json.loads(body[len('data: '):])['status'], 'complete')
+        body = self.client.get('/progress-stream/nope').get_data(as_text=True)
+        self.assertIn('Task not found', body)
+
+    def test_presets_lists_the_catalog(self):
+        listed = self.client.get('/presets').get_json()
+        self.assertIn('white_dark', listed)
+        self.assertIsInstance(listed['white_dark'], str)
+
+    def test_download_serves_only_finished_flac_files(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(self.web, 'OUTPUTS_DIR', td):
+            for name in ('done.flac', 'busy.flac.part', 'notes.txt'):
+                with open(os.path.join(td, name), 'wb') as fh:
+                    fh.write(b'x')
+            r = self.client.get('/download/done.flac')
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.data, b'x')
+            r.close()  # release the file before the temp dir is removed
+            for name in ('busy.flac.part', 'notes.txt', 'missing.flac'):
+                self.assertEqual(self.client.get(f'/download/{name}').status_code,
+                                 404, msg=name)
+
+
+class TestWebCleanup(_WebCase):
+    def test_requires_the_admin_token(self):
+        from unittest import mock
+        with mock.patch.object(self.web, 'ADMIN_TOKEN', None):
+            r = self.client.post('/cleanup', headers={'X-Admin-Token': 'anything'})
+            self.assertEqual(r.status_code, 403)
+        with mock.patch.object(self.web, 'ADMIN_TOKEN', 'tok'):
+            self.assertEqual(self.client.post('/cleanup').status_code, 403)
+            r = self.client.post('/cleanup', headers={'X-Admin-Token': 'wrong'})
+            self.assertEqual(r.status_code, 403)
+
+    def test_removes_old_files_and_finished_tasks_only(self):
+        import time
+        from unittest import mock
+        two_hours = 2 * 3600
+        running = self._task(status='generating', age_s=two_hours)
+        queued = self._task(status='pending', age_s=two_hours)
+        done_old = self._task(status='complete', age_s=two_hours)
+        failed_old = self._task(status='error', age_s=two_hours)
+        done_new = self._task(status='complete', age_s=60)
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(self.web, 'OUTPUTS_DIR', td), \
+                mock.patch.object(self.web, 'ADMIN_TOKEN', 'tok'):
+            old = time.time() - two_hours
+            for name, aged in (('old.flac', True), ('new.flac', False),
+                               ('.gitkeep', True)):
+                path = os.path.join(td, name)
+                with open(path, 'wb') as fh:
+                    fh.write(b'x')
+                if aged:
+                    os.utime(path, (old, old))
+            r = self.client.post('/cleanup', headers={'X-Admin-Token': 'tok'})
+            self.assertEqual(r.get_json(), {'removed_files': 1, 'removed_tasks': 2})
+            self.assertEqual(sorted(os.listdir(td)), ['.gitkeep', 'new.flac'])
+        # a render still in flight keeps its task, however long it has run
+        self.assertEqual(set(self.web.tasks), {running, queued, done_new})
+        self.assertNotIn(done_old, self.web.tasks)
+        self.assertNotIn(failed_old, self.web.tasks)
+
+
+class TestCorpusLocation(unittest.TestCase):
+    """mine_presets finds its corpus by folder, not by a fixed path."""
+
+    def test_folder_argument_beats_environment(self):
+        from unittest import mock
+        import mine_presets
+        with mock.patch.dict(os.environ, {'NOISE_CORPUS_DIR': 'from_env'}):
+            self.assertEqual(mine_presets.corpus_sources()['white'],
+                             os.path.join('from_env', 'white_noise_analysis.json'))
+            self.assertEqual(mine_presets.corpus_sources('from_arg')['brown'],
+                             os.path.join('from_arg', 'brown_noise_analysis.json'))
+
+    def test_missing_corpus_is_a_clear_error(self):
+        import mine_presets
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(FileNotFoundError) as ctx:
+                mine_presets.load_corpus(td)
+        self.assertIn('--corpus-dir', str(ctx.exception))
+        self.assertIn('pink_noise_analysis.json', str(ctx.exception))
+
+    def test_loads_the_three_families_from_a_folder(self):
+        import mine_presets
+        result = {
+            'file': 'a.mp3',
+            'loudness': {'lufs_integrated': -14.0},
+            'stereo_correlation': {'broadband': 0.5, 'low': 0.6, 'mid': 0.5, 'high': 0.4},
+            'spectral': {'slope_db_per_octave': -6.0},
+            'third_octave_bands': [{'center_hz': c, 'level_dbfs': -40.0}
+                                   for c in THIRD_OCTAVE_CENTERS],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            for name in mine_presets.CORPUS_FILES.values():
+                with open(os.path.join(td, name), 'w', encoding='utf-8') as fh:
+                    json.dump([result], fh)
+            corpus = mine_presets.load_corpus(td)
+        self.assertEqual(sorted(corpus), ['brown', 'pink', 'white'])
+        self.assertEqual(corpus['pink'][0]['slope'], -6.0)
+        self.assertEqual(corpus['pink'][0]['corr_bands'], (0.6, 0.5, 0.4))
 
 
 if __name__ == '__main__':

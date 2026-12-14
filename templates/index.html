@@ -490,6 +490,10 @@
                 document.querySelectorAll('.noise-card').forEach(card => {
                     card.classList.remove('selected');
                 });
+            } else {
+                // Back to "None": the render uses the last noise-type quick
+                // pick again, so show it as selected
+                document.getElementById(`noise-${selectedNoiseType}`).classList.add('selected');
             }
         }
 
@@ -667,7 +671,7 @@
 
                 if (data.status === 'complete') {
                     eventSource.close();
-                    showDownload(data.filename, data.warning);
+                    showDownload(data);
                     resetGenerateButton();
                 } else if (data.status === 'error') {
                     eventSource.close();
@@ -702,7 +706,7 @@
 
                     if (data.status === 'complete') {
                         clearInterval(pollInterval);
-                        showDownload(data.filename, data.warning);
+                        showDownload(data);
                         resetGenerateButton();
                     } else if (data.status === 'error') {
                         clearInterval(pollInterval);
@@ -717,24 +721,24 @@
             }, 1000);
         }
 
-        function showDownload(filename, warning) {
+        function showDownload(task) {
             document.getElementById('progress-section').classList.add('hidden');
             document.getElementById('download-section').classList.remove('hidden');
 
             const downloadLink = document.getElementById('download-link');
-            downloadLink.href = `/download/${filename}`;
+            downloadLink.href = `/download/${task.filename}`;
 
             document.getElementById('final-seed').textContent = currentSeed;
 
-            // Update download info
-            const duration = parseInt(document.getElementById('duration-slider').value);
-            const soundName = selectedPreset ||
-                `${selectedNoiseType.charAt(0).toUpperCase() + selectedNoiseType.slice(1)} noise`;
+            // Describe the file from the finished task, not from the form:
+            // the controls may have been moved while it was rendering.
+            const soundName = task.preset ||
+                `${task.noise_type.charAt(0).toUpperCase() + task.noise_type.slice(1)} noise`;
             // The engine reports when the true-peak ceiling kept the render
             // below its loudness target; say so next to the download.
             document.getElementById('download-info').textContent =
-                `${soundName} - ${formatDuration(duration)} - High-quality FLAC` +
-                (warning ? ` - Note: ${warning}` : '');
+                `${soundName} - ${formatDuration(task.duration_minutes)} - High-quality FLAC` +
+                (task.warning ? ` - Note: ${task.warning}` : '');
         }
 
         function showError(message) {

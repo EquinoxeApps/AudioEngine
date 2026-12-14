@@ -27,10 +27,10 @@ AudioEngine/
 ├── presets.py            # Preset catalog, custom-preset store, clamp_preset_lufs
 ├── variation.py          # sample_variation (--vary), predict_fitted_slope
 ├── envelopes.py          # GENERATED per-family envelopes (mine_presets.py --emit-envelopes); do not edit
-├── mine_presets.py       # Dev tool: cluster the competitor corpus, emit band-curve presets / envelopes
+├── mine_presets.py       # Dev tool: cluster the competitor corpus, write the mining report, emit presets / envelopes
 ├── corrections.json      # Stored closed-loop spectral corrections, keyed by curve fingerprint
-├── presets_custom.json   # User-saved presets - not in the repo; created by the first --save-preset
-├── test_engine.py        # unittest suite (101 tests)
+├── presets_custom.json   # User-saved presets - gitignored; created by the first --save-preset
+├── test_engine.py        # unittest suite (116 tests)
 ├── web_app.py            # Flask app
 ├── templates/index.html  # Web UI
 ├── requirements.txt      # Dependency pins
@@ -524,12 +524,16 @@ and Google Fonts from CDNs.
 | `/generate` | POST | JSON `preset`, `noise_type`, `duration` (min, 1-720), `seed`, `correlation` (null = Auto), `vary`; starts a render thread; 400 on bad input, 429 when 2 renders are already running |
 | `/progress/<task_id>` | GET | Task JSON (progress, status, filename, error, warning) |
 | `/progress-stream/<task_id>` | GET | SSE, one event every 0.5 s |
-| `/download/<filename>` | GET | Sends the file from `outputs/` (basename only) |
-| `/cleanup` | POST | Needs `X-Admin-Token` = `CLEANUP_TOKEN` env var (disabled if unset); deletes `outputs/` files and tasks older than 1 h |
+| `/download/<filename>` | GET | Sends a finished `.flac` from `outputs/` (basename only; anything else, including an in-progress `.flac.part`, is 404) |
+| `/cleanup` | POST | Needs `X-Admin-Token` = `CLEANUP_TOKEN` env var (disabled if unset); deletes `outputs/` files older than 1 h and finished tasks older than 1 h (pending or running tasks are kept) |
 
 - No LUFS, match, spec, per-band correlation, verify or save-preset on the web.
 - A missing seed (empty or `'random'`) is **random**, not the CLI's
-  deterministic default.
+  deterministic default. A given seed is masked to 31 bits
+  (`& 0x7FFFFFFF`) exactly as the engine does, so the response, the
+  filename and the metadata show the same value.
+- The download card describes the finished task (its preset/family and
+  duration), not the current form values.
 - Output: `outputs/<preset or family>_<N>min[_vary<NN>]_seed<seed>_<YYYYmmdd_HHMMSS>.flac`.
 - Tasks live in memory (lost on restart); finished tasks are reaped after
   1 h on the next `/generate`. Render errors show only "Generation failed
@@ -564,7 +568,7 @@ None instead of raising on invalid input.
 .venv/Scripts/python -m unittest test_engine -v
 ```
 
-101 tests in 29 classes; file I/O goes to temp directories and the analyzer
+116 tests in 33 classes; file I/O goes to temp directories and the analyzer
 and correction store are stubbed. Covered: SpectrumSpec curves,
 `curve_from_bands` (round trip, floor caps, too few bands, corrections),
 the infrasonic high-pass, codec-floor ceilings, |H|^4 analyzer band
@@ -578,8 +582,11 @@ composition, match JSON parsing, verifier gates and the correction
 lifecycle, the limiter, fades and minimum duration, the LUFS meter (hop
 count, non-48 kHz error), loudness reporting, duration parsing, the CLI
 exit codes and file contract (seed in name and metadata, exact length, no
-partial files). Web coverage is one request-validation test; routes,
-limits, download, cleanup and SSE are untested.
+partial files), and the web app through Flask's test client with the
+render thread stubbed: request validation, seed masking, the 429 limit,
+the worker's filename/warning/error handling, progress + SSE, preset
+listing, download filtering and `/cleanup`. Also `mine_presets` corpus
+lookup. The browser-side JavaScript is untested.
 
 The analyzer-driven dev scripts (`tune_presets.py`, `final_verification.py`,
 `vary_acceptance_run.py`, the `verify.py` wrapper) and `sub20_check.py` were
@@ -590,14 +597,17 @@ removed with the analyzer's retirement; they live on in git history
 
 `requirements.txt`: numpy==2.4.1, scipy==1.17.0, soundfile==0.13.1,
 mutagen==1.47.0 (exact pins), flask>=2.3.0. These numpy/scipy versions need
-**Python >= 3.11** (the file's "3.9+" comment is stale); the venv runs
-3.14.2. mutagen is optional at runtime (metadata only). No other imports.
+**Python >= 3.11**; the venv runs 3.14.2. mutagen is optional at runtime
+(metadata only). No other imports.
 
-`mine_presets.py` reads three analyzer JSONs from hard-coded paths in
-`C:\Users\alexa\Downloads\`, so it only runs on this machine.
-`--emit-presets` / `--emit-envelopes` print to stdout (paste the presets
-between the `# >>> mined presets` / `# <<< mined presets` markers in
-`presets.py`; redirect the envelopes into `envelopes.py`).
+`mine_presets.py` reads the corpus - `white_noise_analysis.json`,
+`pink_noise_analysis.json`, `brown_noise_analysis.json` - from
+`--corpus-dir`, else `$NOISE_CORPUS_DIR`, else `~/Downloads`; a missing
+file is a clear error (exit 2). The corpus JSONs are not in the repo.
+With no flag it writes `report/catalog_mining.md`; `--emit-presets` /
+`--emit-envelopes` print to stdout (paste the presets between the
+`# >>> mined presets` / `# <<< mined presets` markers in `presets.py`;
+redirect the envelopes into `envelopes.py`).
 
 ## Reproducibility
 
@@ -626,13 +636,9 @@ between the `# >>> mined presets` / `# <<< mined presets` markers in
 
 ## Known gaps
 
-- Web: the filename and UI show the raw requested seed, but the engine
-  masks it (`& 0x7FFFFFFF`), so negative or >= 2^31 seeds disagree with
-  the metadata.
-- Web: `/cleanup` deletes tasks older than 1 h whatever their status, so a
-  render running longer than an hour loses its task. Nothing deletes
-  `outputs/` files unless `CLEANUP_TOKEN` is set.
-- Web: `/download` serves any file in `outputs/`, including in-progress
-  `.part` files. The server is Flask's development server.
-- `presets_custom.json` and `outputs/*.flac.part` are not gitignored;
-  `.claude/settings.local.json` is committed.
+- Verification: the external analyzer is retired, so `--verify` cannot run
+  and v5 renders have not been measured (see Reproducibility).
+- `mine_presets.py` needs the three corpus JSONs, which are not in the repo.
+- Web: nothing deletes `outputs/` files unless `CLEANUP_TOKEN` is set and
+  `/cleanup` is called. The server is Flask's development server.
+- `.claude/settings.local.json` is committed.

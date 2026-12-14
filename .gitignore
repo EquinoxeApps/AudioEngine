@@ -37,6 +37,12 @@ outputs/*.flac
 outputs/*.wav
 outputs/*.mp3
 
+# Renders in progress or interrupted (renamed to .flac when complete)
+*.flac.part
+
+# User-saved presets (--save-preset); local to each machine
+presets_custom.json
+
 # Keep the outputs directory
 !outputs/.gitkeep
 

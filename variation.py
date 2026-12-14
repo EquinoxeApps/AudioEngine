@@ -6,8 +6,8 @@ and stereo correlation - by amounts scaled with ``vary`` in [0, 1], so one
 preset can render a portfolio of measurably distinct products. Draws come
 from a deterministic sub-stream hashed from the render seed (never from the
 audio RNG, so the noise stream is untouched), and the sampled target is
-reconstructable without rendering: the engine and the verifier both call
-``sample_variation``.
+reconstructable without rendering: the engine calls ``sample_variation`` and
+keeps the result in ``engine.analysis_target``, which the verifier reads.
 
 Composition order (critical): base preset curve -> stored correction from
 corrections.json -> perturbation. Varied curves inherit the base calibration

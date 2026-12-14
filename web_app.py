@@ -177,6 +177,10 @@ def start_generation():
             seed = int(seed)
         except (ValueError, TypeError):
             return jsonify({'error': 'Invalid seed value'}), 400
+    # The engine renders with seed & 0x7FFFFFFF. Name the file and answer the
+    # client with that effective value, so the UI, the filename and the FLAC
+    # metadata always show the same seed.
+    seed &= 0x7FFFFFFF
 
     # Handle stereo correlation (optional; None = preset default)
     correlation = data.get('correlation')
@@ -281,7 +285,8 @@ def download_file(filename):
     safe_filename = os.path.basename(filename)
     filepath = os.path.join(OUTPUTS_DIR, safe_filename)
 
-    if not os.path.exists(filepath):
+    # Finished renders only: a render in progress is '<name>.flac.part'
+    if not safe_filename.lower().endswith('.flac') or not os.path.isfile(filepath):
         return jsonify({'error': 'File not found'}), 404
 
     return send_file(
@@ -312,11 +317,14 @@ def cleanup_old_files():
             except OSError:
                 pass
 
-    # Also clean up old tasks
+    # Also clean up old finished tasks. A task still pending or generating is
+    # kept however old it is: a long render must not lose its progress and
+    # result, nor stop counting toward the concurrency limit.
     with tasks_lock:
         old_tasks = [
             tid for tid, task in tasks.items()
-            if (datetime.now() - task.created_at).total_seconds() > 3600
+            if task.status in ('complete', 'error')
+            and (datetime.now() - task.created_at).total_seconds() > TASK_RETENTION_SECONDS
         ]
         for tid in old_tasks:
             del tasks[tid]

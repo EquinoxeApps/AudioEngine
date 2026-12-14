@@ -1,5 +1,5 @@
 # AudioEngine - Sleep Sound Generator
-# Python 3.9+ recommended
+# Python 3.11 or newer (required by the numpy and scipy versions pinned below)
 
 # Flask Web Application
 flask>=2.3.0
