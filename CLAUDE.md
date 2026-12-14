@@ -445,7 +445,8 @@ the comparison and correction-learning in `match.py`,
 `corrections.json`, the analyzer-mirroring correlation calibration and
 slope prediction (both shape renders), each preset's `measured_slope`, and
 the historical results in `report/` and VERIFICATION_REPORT.md. The code is
-recoverable from git history (commit `c82d4ed` and the `render-v4` tag).
+recoverable from git history: commit `c82d4ed` is the last one with
+`--verify`, and commit `d69d2ee` (v4) also has the analyzer-driven scripts.
 
 ### Exit codes (`app.py`)
 
@@ -570,7 +571,7 @@ lookup. The browser-side JavaScript is untested.
 
 The analyzer-driven dev scripts (`tune_presets.py`, `final_verification.py`,
 `vary_acceptance_run.py`, the `verify.py` wrapper) and `sub20_check.py` were
-removed earlier; they live on in git history (`render-v4` tag) and their
+removed earlier; they live on in git history (commit `d69d2ee`) and their
 results in `report/` and VERIFICATION_REPORT.md.
 
 ## Dependencies
@@ -600,8 +601,10 @@ redirect the envelopes into `envelopes.py`).
   independent); explicit seeds are used as given. Web renders get a random
   seed unless one is typed.
 - The spectral shaper is pure numpy/scipy FFT math - fully deterministic.
-- Render versions (git tags `render-v3`, `render-v4`); the FLAC `ENCODER`
-  tag records the version ("AudioEngine v5.0"):
+- Render versions: v3 is commit `473245a`, v4 is commit `d69d2ee` (the
+  `render-v3` / `render-v4` tags exist only in the original local clone,
+  not on GitHub). The FLAC `ENCODER` tag records the version
+  ("AudioEngine v5.0"):
   - **v4 differs from v3 for the same seed**: infrasonic HP on band curves,
     run-local codec-floor caps, |H|^4 analyzer mirror, meter/fade fixes.
   - **v5 differs from v4 for the same seed**: power-preserving stereo blend
