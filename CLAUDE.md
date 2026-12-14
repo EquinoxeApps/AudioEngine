@@ -2,229 +2,387 @@
 
 ## Overview
 
-AudioEngine is a professional-grade noise generation application that creates high-quality white, pink, and brown noise audio files. Originally designed to help babies sleep, the application is equally effective for adults seeking relaxation, focus, or sleep assistance.
+AudioEngine renders long, stationary white/pink/brown noise files for sleep,
+relaxation and focus (it was originally built to help babies sleep). Every
+sound is a **target spectrum** - a parametric model (`SpectrumSpec`) or a
+measured 1/3-octave band curve - plus a loudness target and a stereo
+correlation target. The 24 built-in presets were derived from 32 analyzed
+top-performing YouTube noise videos, and **match mode** reproduces the
+measured spectrum of any analyzed audio file.
 
-The spectral-shaping stage is **parametric and analysis-driven**: instead of three hardcoded noise types, a single parametric model (`SpectrumSpec`) describes any target spectrum — broadband slope, low-end plateau, high-frequency low-pass knee, parametric band boosts — and **match mode** can reproduce the measured spectrum of any competitor audio file from an analyzer JSON, with closed-loop verification.
+Components:
 
-The application consists of two main components:
-1. **Core Audio Engine** (`app.py` + `spectrum.py`) - DSP noise generator
-2. **Web Interface** (`web_app.py` + `templates/index.html`) - Flask app with real-time progress tracking
+1. **Engine** - `app.py` (render pipeline, CLI) + `spectrum.py` (spectral core)
+2. **Targets** - `presets.py` (catalog), `variation.py` (`--vary`),
+   `match.py` (match mode + closed-loop verification)
+3. **Web interface** - `web_app.py` + `templates/index.html` (Flask)
 
-## Architecture
-
-### Files
+## Files
 
 ```
 AudioEngine/
-├── app.py              # Core engine (two-pass render, LUFS, limiter, fades, CLI)
-├── spectrum.py         # Parametric spectral core (see below)
-├── match.py            # Match mode + closed-loop verification
-├── presets.py          # Preset catalog (7 parametric + mined band-curve entries)
-├── variation.py        # Seeded spectral variation (--vary): sample_variation
-├── envelopes.py        # Generated per-family variation envelopes (mine_presets.py)
-├── mine_presets.py     # Dev tool: cluster corpus into masters, emit band-curve presets
-├── test_engine.py      # unittest suite
-├── corrections.json    # Stored closed-loop spectral corrections
-├── web_app.py          # Flask web application
-├── templates/index.html# Web UI
-├── report/             # v4 closed-loop verification tables (historical)
-└── outputs/            # Generated audio files
+├── app.py                # Engine (BabyNoiseEngineOptimized): two-pass render, limiter, LUFS meter, CLI
+├── spectrum.py           # SpectrumSpec, curve_from_bands, SpectralProcessor, correction-store helpers
+├── match.py              # Match-target loading, closed-loop --verify, analyzer env config
+├── presets.py            # Preset catalog, custom-preset store, clamp_preset_lufs
+├── variation.py          # sample_variation (--vary), predict_fitted_slope
+├── envelopes.py          # GENERATED per-family envelopes (mine_presets.py --emit-envelopes); do not edit
+├── mine_presets.py       # Dev tool: cluster the competitor corpus, emit band-curve presets / envelopes
+├── corrections.json      # Stored closed-loop spectral corrections, keyed by curve fingerprint
+├── presets_custom.json   # User-saved presets - not in the repo; created by the first --save-preset
+├── test_engine.py        # unittest suite (101 tests)
+├── web_app.py            # Flask app
+├── templates/index.html  # Web UI
+├── requirements.txt      # Dependency pins
+├── VERIFICATION_REPORT.md# Historical (v4) verification report
+├── recommendation        # Research memo on audience noise-texture preferences (markdown, not code)
+├── report/               # Historical tables: v4 verification (preset_*, match_*, vary_*,
+│                         #   summary.json, vary_acceptance.json), legacy_* regression gate,
+│                         #   varyfix_* (v3), catalog_mining.md + catalog_summary.json (mining)
+├── outputs/              # Web renders and --verify renders (CLI renders go to the cwd or -o)
+└── .claude/settings.local.json  # Local Claude Code permissions (committed)
 ```
 
-### `spectrum.py` - the parametric core
+## How a render works
 
-- **`SpectrumSpec`** dataclass: `slope_db_per_octave` (+2 to -18; PSD domain),
-  `plateau_hz` (low-end shelf, None = slope continues to the high-pass),
-  `lowpass_knee_hz` + `lowpass_order` (2-8), `band_boosts`
-  (list of `(freq_hz, gain_db, q)`, exact RBJ peaking responses), `hp_hz`
-  (infrasonic high-pass, default 8 Hz). `spec.gain_db(freqs)` returns the
-  magnitude response in dB, anchored to 0 dB at 1 kHz.
-- **`curve_from_bands(bands)`** builds a gain curve from measured 1/3-octave
-  band levels (analyzer JSON). Interpolates in
-  log-frequency/dB, converts band-integrated levels to a PSD response
-  (removes the +3 dB/oct third-octave bandwidth tilt), and treats bands at or
-  below -90 dBFS as ceilings ("at most this level", never chased - that's
-  codec/noise floor).
-- **`SpectralProcessor`** applies the curve to streamed audio via overlap-save
-  FFT convolution (32 768-tap linear-phase FIR, Kaiser window): exact linear
-  convolution carried across chunks, so chunk seams are sample-perfect and
-  memory is constant regardless of duration. It also blends three noise
-  sources (shared bed + independent per-channel) in the frequency domain to
-  hit a target interchannel **correlation** rho, optionally per band
-  (low 20-250 Hz / mid 250-4k / high 4k-22.8k, matching the analyzer). The
-  per-band targets are cross-faded into one correlation profile rho(f) and
-  both source weights are derived from it per bin (sqrt(|rho|) shared,
-  sqrt(1-|rho|) independent), so the blend is power-preserving: each
-  channel's spectrum is the target curve whatever the correlation targets.
-  A design-time calibration predicts what the analyzer will report (inner
-  products of the bandpassed FIRs) and pre-compensates the blend for
-  bandpass-skirt leakage. If a target is unreachable (predicted reading more
-  than 0.05 off after calibration) the engine prints a warning; the
-  prediction is exposed as `SpectralProcessor.predicted_correlations` and
-  `engine.analysis_target['correlation_predicted']`.
+`BabyNoiseEngineOptimized` (`app.py`) resolves its target in the
+constructor and renders in two passes (`generate_and_save_optimized`):
 
-### Engine modes (`BabyNoiseEngineOptimized`)
+1. **Resolve the target** (see "Engine modes"): a gain curve (dB vs
+   frequency, 0 dB at 1 kHz), a loudness target and correlation targets.
+   If `corrections.json` holds a correction for this exact curve, it is
+   added on top (see "Closed-loop verification").
+2. **Seed.** An explicit `seed` is used as `seed & 0x7FFFFFFF` (not hashed).
+   Without one, the seed is SHA-256 of
+   `"<ident>|<duration string>|48000|24"`, where ident is `preset:<id>`,
+   `match:<file basename>` or `spec:<repr of the spec>`. The duration
+   string is hashed as typed, so `'30 mins'` and `'30 min'` give different
+   default seeds. The audio RNG is numpy `default_rng` (PCG64) seeded with
+   `base_seed + 1_000_000`.
+3. **Draw noise.** One `standard_normal((n, 3))` draw per 1-second chunk,
+   scaled by 0.1: column 0 is a shared bed, columns 1-2 are independent
+   left/right streams (Gaussian white noise; absolute level comes later).
+4. **Shape and blend** with `SpectralProcessor` (below), in blocks of
+   3 x 32 768 + 1 = 98 305 samples (full use of a 131 072-point FFT),
+   decoupled from the 1-second draws. Overlap-save makes the output
+   independent of block boundaries. The shaper is not delay-compensated:
+   its first ~0.34 s (half the FIR) ramps up from silence, under the fade-in.
+5. **Fades.** 5-second squared fade-in and fade-out by global sample
+   position, applied identically in both passes.
+6. **Pass 1 - measure.** BS.1770-4 integrated loudness of the faded signal
+   (K-weighting biquads hard-coded for 48 kHz; 400 ms windows, 100 ms hop;
+   absolute gate -70 LUFS, relative gate -10 LU; channel energies summed)
+   and its sample peak. Renders longer than 20 min measure only the first
+   10 min (the noise is stationary). Progress 0-50 %.
+7. **Gain.** `gain = target - measured`, capped at the sample-peak headroom
+   to the ceiling + 3 dB (the limiter may shave up to ~3 dB of peaks), and
+   1 dB lower again when pass 1 was truncated. If the cap withholds more
+   than 0.05 dB, `engine.render_warning` says so (shown in the web UI).
+   `engine.achieved_lufs` = measured + applied gain - `render_lufs_offset`
+   (analyzer-facing). The limiter's effect on loudness is not re-measured.
+8. **Pass 2 - write.** The RNG is reseeded identically, so the noise is
+   bit-identical to pass 1. Fade, gain, then the true-peak lookahead
+   limiter: 4x-oversampled peak detection (`resample_poly`, 81-tap
+   Kaiser(5) kernel), 5 ms lookahead, 0.5 ms attack, 50 ms release, ceiling
+   `peak_limit_dbfs` = -1 dBTP. Unity gain below the ceiling, exactly
+   ceiling/peak above it (no knee). Output is clipped to +-1; the limiter's
+   5 ms (240-sample) delay is trimmed from the start and flushed at the
+   end, so the file is exactly `int(duration x 48000)` samples. Progress
+   50-100 %.
+9. **File.** 48 kHz / 24-bit (PCM_24) stereo FLAC, written to
+   `<name>.flac.part` and renamed into place when complete. On any error
+   the `.part` file is deleted, so an interrupted render never leaves a
+   truncated file at the final path.
+10. **Tags** (needs mutagen; skipped with a warning without it):
+    `TITLE` (preset id, match name or "<Family> Noise"),
+    `ALBUM` "Focus & Sleep Sounds", `ARTIST` "AudioEngine",
+    `GENRE` "Ambient", `ENCODER` "AudioEngine v5.0", and
+    `COMMENT` = `Duration: <min> min, LUFS: <achieved>, Peak limit: -1.0 dBTP,
+    Type: <family>, Mode: <mode>, Seed: <seed>[, Preset: <id>][, Match:
+    <name>][, Vary: 0.30][, Correction: <fingerprint>:<hash>]`.
+    The LUFS recorded is `achieved_lufs`, not the target.
 
-First match wins: `match_target` > `preset` > `spec` > noise-family alias.
+Contract: 48 kHz only (anything else raises - the K-weighting constants are
+48 kHz), 24-bit only, stereo, 15 s (2 x 5 s fades + margin) to 12 h.
+Output is stationary by construction.
 
-- **preset**: `--preset <id>`; a `SpectrumSpec` + LUFS + correlation target
-  from `presets.py`.
-- **spec**: `--slope ...` parametric mode from CLI options.
-- **match**: `--match analysis.json`; reproduces a measured spectrum.
-- **alias** (default): a bare `noise_type` (`white`/`pink`/`brown`) resolves
-  to its preset via `NOISE_PRESET_ALIASES` in `app.py` and renders in preset
-  mode: `white` → `white_dark`, `pink` → `pink_textbook`,
-  `brown` → `brown_standard`.
+## `spectrum.py` - the spectral core
 
-### Downstream chain
+### `SpectrumSpec`
 
-1. Deterministic PRNG (SHA-256 seed hashing); three sources per chunk
-2. Spectral shaping + correlation blending (SpectralProcessor)
-3. Two-pass BS.1770-4 LUFS normalization
-4. True-peak lookahead limiter (4x oversampled, -1 dBTP ceiling; unity gain
-   below the ceiling, no knee)
-5. 5-second squared fades
+| Field | Range (default) | Meaning |
+|---|---|---|
+| `slope_db_per_octave` | -18 to +2 (0) | Broadband PSD slope, pivot 1 kHz |
+| `plateau_hz` | 5-2000 Hz or None | Below it the response is flat at the slope's level there; None = slope continues to the high-pass |
+| `lowpass_knee_hz`, `lowpass_order` | Hz or None, 2-8 (4) | Butterworth-magnitude high-frequency roll-off |
+| `band_boosts` | list of `(freq_hz, gain_db, q)` | Exact RBJ peaking-biquad magnitude responses |
+| `hp_hz`, `hp_order` | 0-100 Hz (8), (2) | Butterworth-magnitude infrasonic high-pass |
 
-Output is stationary by construction. 48 kHz (only - the K-weighting
-constants are 48 kHz) / 24-bit stereo FLAC, 15 s - 12 h (minimum = 2 x the
-5 s fades + margin). The file is exactly duration x 48000 samples long.
-Same parameters + same seed = bit-identical file.
+`spec.gain_db(freqs)` is the sum of those terms, re-anchored to 0 dB at
+1 kHz. Slopes are PSD-domain (per Hz): textbook white 0, pink -3,
+brown -6 dB/oct.
 
-Renders are written to `<name>.flac.part` and renamed into place when
-complete, so an interrupted render never leaves a truncated file at the
-final path. If the true-peak guard has to hold the gain below the loudness
-target, the engine says so (`engine.render_warning`, shown in the web UI)
-and the metadata records the loudness actually reached
-(`engine.achieved_lufs`), not the target.
+### `curve_from_bands(bands)` - measured band curves
 
-### Stereo correlation
+Used by match mode, band-curve presets and custom presets. Input: band
+levels as `{"center_hz", "level_dbfs"}` dicts or `(center, level)` pairs,
+any number of them, at least 2 above the floor (else `ValueError`).
 
-- `correlation` rho in [-1, 1]: 1 = dual-mono, ~0.5 = typical competitor,
-  0 = fully wide, <0 = out-of-phase. Optional per-band targets
-  `(low, mid, high)` - e.g. `pink_deep` uses `(0, 0, -0.44)` (stable bottom,
-  out-of-phase top; -0.44 is what a fully out-of-phase top measures on a
-  curve that steep - the cluster's -0.8 is unreachable there).
-- Legacy `stereo_width` maps linearly: rho = 1 - width (warns but works).
-- Web UI exposes an "Auto" correlation control; presets carry their own
-  measured values.
+- Bands at or below `FLOOR_DB` = -90 dBFS are codec/noise floor. They act
+  only as ceilings ("at most this level", 1 dB under the cap) over their
+  own run of floored bands; they are never chased and never clamp
+  above-floor bands elsewhere.
+- Knots are interpolated in log-frequency/dB onto a fixed 1200-point grid
+  (5 Hz-24 kHz) and smoothed (~1/12 octave). Below the lowest band the
+  curve continues the measured low-end slope (never rising toward DC).
+- Band-integrated levels become a PSD response by removing the third-octave
+  bandwidth tilt (-10 log10(f / 1 kHz), i.e. -3 dB/oct).
+- An 18 Hz 8th-order Butterworth high-pass keeps energy out of the
+  sub-20 Hz region.
+
+### Correction-store helpers
+
+- `curve_fingerprint(fn)`: first 16 hex chars of SHA-256 over the curve at
+  the 31 third-octave centers (20 Hz-20 kHz), rounded to 0.01 dB. It covers
+  curve shape only, not loudness or correlation.
+- `correction_curve(centers, deltas)`: the negated deltas, interpolated in
+  log-f, flat above the top band, tapered to 0 over the third-octave below
+  20 Hz, ~1/24-octave smoothing.
+- `apply_stored_correction(fn, store)` adds the stored correction when the
+  fingerprint is in the store.
+
+### `SpectralProcessor` - shaping + stereo blend
+
+- **Filters.** The gain curve is sampled on a 32 768-point grid (DC bin
+  zeroed) and turned into 32 768-tap linear-phase FIRs (Kaiser window,
+  beta 14); resolution fs / 32 768 = ~1.5 Hz.
+- **Streaming.** Overlap-save with the last 32 767 input samples carried
+  over: chunked output is sample-identical to one-shot processing, and
+  memory is constant for any duration.
+- **Correlation blend.** The (low, mid, high) targets are cross-faded into
+  one profile rho(f) with 4th-order Butterworth-power crossovers at 250 Hz
+  and 4 kHz. Per frequency, left = sqrt(|rho|) x bed + sqrt(1-|rho|) x L,
+  right = +-sqrt(|rho|) x bed + sqrt(1-|rho|) x R (minus where rho(f) < 0).
+  The weights are power-complementary, so each channel's spectrum is the
+  target curve whatever the correlation. rho = 1 everywhere takes a mono
+  shortcut (identical channels).
+- **Calibration.** The analyzer measures correlation through 4th-order
+  Butterworth bandpasses (20-250 Hz, 250 Hz-4 kHz, 4 kHz-22.8 kHz) run
+  forward-backward, i.e. |H|^4 weighting (`analyzer_corr_band_weights`).
+  The processor predicts that reading from its FIRs and adjusts the
+  per-band blend values (up to 8 iterations, tolerance 0.01) to
+  pre-compensate bandpass-skirt leakage. A target still more than 0.05 off
+  prints `WARNING: <band>-band correlation target ... is unreachable`.
+  Predictions (broadband, low, mid, high):
+  `SpectralProcessor.predicted_correlations` and
+  `engine.analysis_target['correlation_predicted']`. All 24 built-in
+  presets are currently reachable.
+
+## Engine modes
+
+First match wins: `match_target` > `preset` > `spec` > `noise_type` alias.
+
+| Mode | Gain curve | Default LUFS | Default correlation | `--verify` slope target |
+|---|---|---|---|---|
+| match (`--match`) | `curve_from_bands` of the JSON bands | JSON `lufs_integrated` | JSON per-band values | JSON `spectral.slope_db_per_octave` |
+| preset (`--preset`) | `spec.gain_db` or `curve_from_bands(bands)` | preset `lufs` | preset `correlation` / `correlation_bands` | preset `measured_slope` |
+| preset + `--vary` | from `sample_variation` | varied | varied | predicted fitted slope of the varied curve |
+| spec (`--slope ...`) | `SpectrumSpec` from CLI options | -14 | 0.0 | the spec slope, only with no low-pass knee and no band boosts |
+| alias (`--noise`) | renders as preset mode | | | |
+
+Aliases (`NOISE_PRESET_ALIASES` in `app.py`): `white` -> `white_dark`,
+`pink` -> `pink_textbook`, `brown` -> `brown_standard`. In preset mode the
+noise family used in names and metadata is the preset id's prefix.
+
+The CLI picks the mode as `--match` > `--preset` > `--slope` > `--noise`
+(default `pink`). `--plateau`, `--lowpass-knee`, `--lowpass-order`,
+`--band-boost` and `--hp` only take effect with `--slope`.
+
+### Overrides
+
+- `--lufs` / `target_lufs`: the loudness the analyzer should read. The
+  engine renders at `lufs + render_lufs_offset` (only `brown_analog` has
+  an offset, +0.7) and `--verify` gates the requested value.
+- `--correlation` / `correlation`: one broadband rho in [-1, 1]. It
+  **clears** per-band targets from the preset, match target or variation
+  (unless the API caller also passes `correlation_bands`).
+- `--stereo-width` (legacy): rho = 1 - clamp(width, 0, 1); clears per-band
+  targets, overrides everything, prints a note.
+- When per-band targets exist, the broadband value is not rendered - it is
+  only the `--verify` gate. Without per-band targets, all three bands get
+  the broadband value.
+
+Correlation scale: 1 = dual-mono, ~0.5 = typical competitor, 0 = fully
+wide, < 0 = out-of-phase.
 
 ## Presets
 
-Derived from 32 analyzed top-performing YouTube noise videos: the seven
-parametric presets were tuned with the analyzer in the loop so each measures
-like its cluster; `mine_presets.py` adds one band-curve preset per
-additional distinct master in the corpus. Nominal
-spec slopes are steeper than measured where a plateau dilutes the
-analyzer's fit range; "measures" is the analyzer-fitted slope of the render.
+24 built-in presets (`PRESETS` in `presets.py`), of two kinds:
 
-Presets are the only product: a bare noise family is just an alias for one
-of them (`NOISE_PRESET_ALIASES` in `app.py`):
+- **Parametric** (†, the original seven): a `SpectrumSpec` tuned with the
+  analyzer in the loop so the render measures like its corpus cluster.
+  Nominal spec slopes are steeper than measured where a plateau dilutes the
+  analyzer's fit range.
+- **Band-curve** (the other 17): the source master's measured 1/3-octave
+  bands rendered through `curve_from_bands` (same machinery as match mode),
+  one per additional distinct master found by `mine_presets.py`
+  (see `report/catalog_mining.md`).
 
-| Noise family | Alias for |
-|---|---|
-| `white` | `white_dark` |
-| `pink` | `pink_textbook` |
-| `brown` | `brown_standard` |
+"Slope" is the preset's `measured_slope`: the analyzer-fitted slope of a
+render, and the `--verify` slope target. rho is broadband; per-band values
+(low/mid/high) follow in brackets.
 
-| Preset id | Measures (dB/oct) | LUFS | rho | Character |
+| Preset | Slope | LUFS | rho [low/mid/high] | Character |
 |---|---|---|---|---|
-| `white_classic` † | ~-1.2 | -14 | 0.0 | Bright full-spectrum static |
-| `white_dark` † | ~-8.0 | -14 | 0.2 | What most "white noise" videos actually are |
-| `white_airy` | -8.8 | -17.7 | 0.01 | Fully wide, dark mids, HF rise above 10 kHz |
-| `white_balanced` | -4.9 | -14.9 | 0.52 | Halfway white↔pink; study/focus house sound |
-| `white_drift` | -8.0 | -14.0 | 0.37 | Dark white with a 16-20 kHz air lift |
-| `white_rumble` | -11.0 | -13.0 | 0.36 | Brown-dark "white", strong 40-63 Hz resonant peak |
-| `white_soft` | -6.5 | -14.0 | 0.04 | Wide and soft, ragged mids, -59 dBFS HF shelf |
-| `white_star` | -8.0 | -14.0 | 0.14 | Dark white with a -70 dBFS HF floor |
-| `white_velvet` | +1.5 | -18 ‡ | 0.53 | "Deep white": rising low end into a 250-400 Hz hump |
-| `pink_textbook` † | ~-4.6 | -14 | 0.5 | ADHD/Pomodoro cluster |
-| `pink_deep` † | ~-14.2 | -17 | 0 / high -0.44 | Soothing/thick cluster |
-| `pink_warm_432` † | ~-6.8 | -14.6 | 0.0 | +2.5 dB peak at 432 Hz (Q=1) |
-| `pink_classic_deep` | -9.9 | -17.0 | 0.56 | The big-channel default deep pink |
-| `pink_cradle` | -5.7 | -21.1 | 0.85 | Near-mono, low end rolled off below ~80 Hz |
-| `pink_mono` | -9.2 | -20.2 | 1.0 | Mono, textbook-clean power law |
-| `pink_static_bed` | -6.3 | -18.0 | 0.0 | Plateau to 160 Hz, cliff, flat -51 dBFS bed to 20 kHz |
-| `pink_thick` | -14.5 | -13.7 § | 0.0 | Very deep, cozy and loud |
-| `brown_standard` † | ~-10.8 | -16 | 0.55 | Classic house curve |
-| `brown_abyss` † | ~-16.9 | -16 | 0.35 | Depths/deep-focus cluster |
-| `brown_healing` | -12.9 | -17.4 | 0.57 | 31-40 Hz peak, 2.5-8 kHz "air" shelf |
-| `brown_analog` | -11.4 | -21.7 § | 1.0 | Mono, textbook-clean power law |
-| `brown_layered` | -8.6 | -21.1 | 0.0 | Lightest brown; fully wide, flat 20-50 Hz plateau |
-| `brown_depths` | -14.4 | -18.5 | 0.87 | Sub-heavy, near-mono, 31.5 Hz peak |
-| `brown_lounge` | -10.7 | -18 ‡ | 1.0 | Mono clean power law, quiet lounge master |
+| `white_classic` † | -1.2 | -14.0 | 0.0 | Bright full-spectrum static |
+| `white_dark` † | -8.1 | -14.0 | 0.2 | What most "white noise" videos actually are |
+| `white_airy` | -8.8 | -17.68 | 0.007 [0.004/0.018/0.464] | Fully wide, dark mids, HF rise above 10 kHz |
+| `white_balanced` | -4.86 | -14.86 | 0.522 [0.598/0.371/0.248] | Halfway white-pink; study/focus house sound |
+| `white_drift` | -8.02 | -14.01 | 0.367 [0.416/0.039/0.637] | Dark white with a 16-20 kHz air lift |
+| `white_rumble` | -11.05 | -12.96 | 0.365 [0.366/0.304/0.467] | Brown-dark "white", strong 40-63 Hz resonant peak |
+| `white_soft` | -6.46 | -14.01 | 0.04 [0.04/0.04/0.18] | Wide and soft, ragged mids, -59 dBFS HF shelf |
+| `white_star` | -7.96 | -13.97 | 0.145 [0.127/0.194/0.218] | Dark white with a -70 dBFS HF floor |
+| `white_velvet` | +1.54 | -18.0 ‡ | 0.534 [0.579/0.522/0.489] | "Deep white": rising low end into a 250-400 Hz hump |
+| `pink_textbook` † | -4.6 | -14.0 | 0.5 | ADHD/Pomodoro cluster |
+| `pink_deep` † | -14.2 | -17.0 | 0.0 [0/0/-0.44] | Soothing/thick cluster |
+| `pink_warm_432` † | -6.8 | -14.6 | 0.0 | +2.5 dB peak at 432 Hz (Q 1) |
+| `pink_classic_deep` | -9.95 | -17.01 | 0.556 [0.552/0.49/0.499] | The big-channel default deep pink |
+| `pink_cradle` | -5.7 | -21.09 | 0.851 [0.786/0.943/0.359] | Near-mono, low end rolled off below ~80 Hz |
+| `pink_mono` | -9.19 | -20.18 | 1.0 [1/1/1] | Mono, textbook-clean power law |
+| `pink_static_bed` | -6.32 | -17.99 | -0.002 [-0.005/0.001/0.086] | Plateau to 160 Hz, cliff, flat -51 dBFS bed to 20 kHz |
+| `pink_thick` | -14.47 | -13.7 § | 0.0 [0.002/-0.002/-0.812] | Very deep, cozy and loud |
+| `brown_standard` † | -10.8 | -16.0 | 0.55 | Classic house curve |
+| `brown_abyss` † | -16.9 | -16.0 | 0.35 | Depths/deep-focus cluster |
+| `brown_healing` | -12.86 | -17.42 | 0.566 [0.563/0.549/0.002] | 31-40 Hz peak, 2.5-8 kHz "air" shelf |
+| `brown_analog` | -11.41 | -21.7 § | 1.0 [1/1/1] | Mono, textbook-clean power law |
+| `brown_layered` | -8.62 | -21.07 | -0.008 [-0.006/-0.003/0.088] | Lightest brown; fully wide, flat 20-50 Hz plateau |
+| `brown_depths` | -14.42 | -18.5 | 0.869 [0.841/0.743/0.405] | Sub-heavy, near-mono, 31.5 Hz peak |
+| `brown_lounge` | -10.7 | -18.0 ‡ | 1.0 [1/1/1] | Mono clean power law, quiet lounge master |
 
-† the original seven, parametric `SpectrumSpec` entries. All others are
-band-curve presets: the source master's measured 1/3-octave bands rendered
-via `curve_from_bands` (same machinery as match mode), mined from the
-corpus by `mine_presets.py` (see `report/catalog_mining.md`).
-‡ LUFS clamped up from an abnormally quiet source master (-27 / -28 LUFS).
-§ Loudness set below the source's: the true-peak ceiling caps these
-high-crest spectra (pink_thick -13.0 → -13.7, brown_analog -20.0 → -21.7;
-brown_analog also carries `render_lufs_offset` +0.7 to compensate the
-analyzer-vs-engine meter bias on extreme sub-heavy content).
+Parametric specs (slope dB/oct, plateau Hz, low-pass knee/order, HP Hz):
 
-Loudness policy for mined/custom presets: carry the source LUFS, except
-sources below -22 LUFS are clamped to -18 (mastering accidents), and nothing
-ships above -12.5 (`clamp_preset_lufs` in `presets.py`).
+| Preset | Slope | Plateau | Low-pass | HP | Boost |
+|---|---|---|---|---|---|
+| `white_classic` | -3.0 | 100 | 2500 / 3 | 80 | |
+| `white_dark` | -9.5 | 80 | none | 60 | |
+| `pink_textbook` | -4.5 | 45 | 2000 / 2 | 15 | |
+| `pink_deep` | -13.5 | 60 | 1000 / 3 | 25 | |
+| `pink_warm_432` | -8.5 | 80 | none | 60 | 432 Hz, +2.5 dB, Q 1 |
+| `brown_standard` | -12.5 | 100 | 2000 / 2 | 8 | |
+| `brown_abyss` | -16.5 | 60 | 1000 / 3 | 40 | |
+
+Notes:
+
+- ‡ LUFS clamped up to -18 from an abnormally quiet source master
+  (white_velvet -27, brown_lounge -28).
+- § LUFS set below the source's because the true-peak ceiling caps these
+  high-crest spectra (`LUFS_ACHIEVABLE` in `mine_presets.py`):
+  pink_thick -13.0 -> -13.7, brown_analog -20.0 -> -21.7. brown_analog also
+  carries `render_lufs_offset` +0.7 to compensate the analyzer-vs-engine
+  meter bias on extreme sub-heavy content.
+- pink_deep's high band is -0.44: what a fully out-of-phase top measures on
+  a curve that steep (the cluster's -0.8 is unreachable there).
+- Stored corrections exist (in `corrections.json`) for pink_classic_deep,
+  pink_cradle, pink_static_bed, pink_thick, brown_healing and brown_lounge.
+
+Loudness policy for mined and custom presets (`clamp_preset_lufs`): carry
+the source LUFS, except sources below -22 LUFS are clamped to -18 (mastering
+accidents) and nothing ships above -12.5.
 
 ### Custom presets
 
-`presets_custom.json` (loaded alongside `presets.py`) holds user-saved
-band-curve presets. Snapshot any match target into the catalog:
+`presets_custom.json` (next to `presets.py`, merged into `PRESETS` at
+import) holds user-saved band-curve presets. Snapshot a match target:
 
 ```bash
-python app.py --match analysis.json --match-file "substring" --save-preset brown_myfind
+python app.py --match analysis.json --match-file "substring" --save-preset brown_myfind [--family brown]
 ```
 
-Custom presets appear in `--list-presets` and the web dropdown like any
-other and verify with `app.py --verify --preset <id>`.
+- Requires `--match` (else exit 2). It saves and exits 0 **without
+  rendering or verifying**, even if `--verify` is given.
+- The id must match `[a-z][a-z0-9_]*` and cannot shadow a built-in;
+  re-saving an existing custom id overwrites it silently.
+- Stored: `bands`, `family`, `lufs` (the match target's, through
+  `clamp_preset_lufs`; `--lufs` is ignored), `correlation`,
+  `correlation_bands`, `measured_slope` (so the slope is gated).
+- Family (used by `--vary`): `--family`, else the id prefix if it names a
+  family, else inferred from the target slope via the family envelopes.
+- Every entry must have `bands`. A custom preset has the same fingerprint
+  as the match target it came from, so they share a stored correction.
+- Custom presets appear in `--list-presets` and the web dropdown (re-read
+  on each request) and verify with `app.py --verify --preset <id>`.
 
 ## Variation mode (`--vary`)
 
 `--vary <0-1>` (presets only, built-in and custom) lets the seed perturb the
-spectral target itself, so N renders of one preset are N measurably distinct
-products, each inside the envelope of what succeeds in the corpus.
+spectral target itself, so N renders of one preset are N measurably
+distinct products, each inside the envelope of what succeeds in the corpus.
 
-- `sample_variation(preset_id, seed, vary)` in `variation.py` is the single
-  source of truth: a pure function returning
-  `(curve_fn, lufs, corr, corr_bands, expected_bands)`, used by both the
-  engine and the verifier — the target is reconstructable without rendering.
-- Perturbation model (bounds at vary = 1, scaled linearly): tilt ±2 dB/oct
-  pivoting at 1 kHz; low/HF shelf shifts ±1/3 octave as smooth gain ramps;
-  2-3 log-frequency Gaussian ripples ≤ ±1.5 dB (Q 0.7-1.2, 60 Hz-6 kHz);
-  LUFS ±1.5 (clamped to the family envelope, itself inside [-21, -12.5]);
-  per-band ρ ±0.15 (per-band structure preserved, [-1, 1]); broadband ρ is
-  derived from the per-band targets by energy weighting when per-band
-  structure exists, and sampled independently otherwise (the analyzer's
-  measured broadband is the energy-weighted mean of the per-band
-  correlations).
-- Family envelope (generated `envelopes.py`, from `mine_presets.py
-  --emit-envelopes`): the tilt is clamped so the predicted fitted slope of
-  the sampled curve never leaves its family's corpus slope bounds, even at
-  vary = 1 from an edge preset. Slope prediction mirrors the analyzer
-  (PSD-domain fit, 40 Hz-16 kHz, codec-knee backoff).
-- Composition order: base preset curve → stored correction → perturbation.
-  **Varied curves get no stored corrections** (their fingerprints are
-  unique; storing would grow corrections.json unboundedly). A varied
-  `--verify` band failure is a composition bug, not something to patch.
-- Codec-floor caps of band-curve presets stay ceilings under perturbation
-  (down only, never up).
+- `sample_variation(preset_id, seed, vary, corrections=None)` in
+  `variation.py` returns `(curve_fn, lufs, corr, corr_bands,
+  expected_bands)`. The engine calls it and stores the result in
+  `engine.analysis_target`, which the verifier reads; the target is
+  reconstructable without rendering.
+- Draws come from a separate SHA-256 sub-stream of
+  `"<base_seed>|vary|<preset_id>"` ("vary" is the literal word). The draws
+  do not depend on the amount: for one seed, changing `--vary` rescales the
+  same perturbation (before clamps).
+- Perturbation (bounds at vary = 1, scaled linearly):
+  - tilt +-2 dB/oct pivoting at 1 kHz;
+  - low and HF shelf shifts +-1/3 octave as gain ramps: low = local
+    100-250 Hz slope x shift, full at <= 40 Hz fading to 0 at 250 Hz; HF =
+    local 2-8 kHz slope x shift, 0 at 2 kHz rising to full at 8 kHz;
+  - 2-3 log-frequency Gaussian ripples, amplitude <= +-1.5 dB (only the
+    amplitude scales with vary), Q 0.7-1.2 (sigma = 0.5/Q octaves),
+    centers 60 Hz-6 kHz;
+  - LUFS +-1.5, clamped to the family envelope widened to include the
+    preset's own LUFS (so pink_cradle, brown_layered and brown_analog can
+    sit below -21, down to their own LUFS); `render_lufs_offset` still
+    applies;
+  - per-band rho +-0.15, clamped to [-1, 1]. Broadband rho is derived from
+    the per-band targets by energy weighting when per-band structure exists
+    (so it shifts slightly at any vary > 0, e.g. brown_depths 0.869 ->
+    0.840); otherwise it is sampled +-0.15 and clamped to the family's
+    broadband-rho envelope (not widened - white_classic at 0.0 can only
+    get more correlated).
+- Slope envelope: the tilt is clamped so the predicted fitted slope stays
+  inside the family's corpus slope bounds (first-order clamp plus up to 3
+  refinement iterations; best-effort, not re-checked after the last step).
+  Slope prediction mirrors the analyzer: PSD-domain fit, 40 Hz-16 kHz, 24
+  bins/decade, codec-knee backoff.
+- Family: the entry's `family` field, else the id prefix, else
+  `ValueError`.
+- Composition: base preset curve -> stored correction -> perturbation.
+  Varied curves get no stored corrections of their own and the verifier
+  skips correction passes for them (their fingerprints are unique; storing
+  would grow corrections.json without bound). A varied `--verify` band
+  failure is a composition bug, not something to patch. A varied render's
+  `Correction:` tag records the base preset's correction.
+- Codec-floor ceilings stay ceilings: perturbation can only push floored
+  regions down. The ceiling is a log-f line across each floored run, not
+  the base curve itself, so at any vary > 0 a few presets are pulled up to
+  ~1 dB below their base near the floor (pink_classic_deep -1.1 dB and
+  pink_cradle -0.9 dB around 16.6 kHz; pink_thick, brown_lounge,
+  brown_healing about -0.3 dB around 10-13 kHz).
+- `envelopes.py` (generated): per family, min/max over the corpus cluster
+  representatives of slope, LUFS (floor -21) and broadband rho:
+  white slope -11.05..1.54, pink -14.47..-4.46, brown -16.9..-8.62.
 
 Determinism contract:
 
-1. Same preset + seed + vary → bit-identical file.
-2. `--vary 0` or omitted → bit-identical to today's behavior (the audio RNG
-   stream is untouched; variation draws come from a separate SHA-256
-   sub-stream `seed|vary|preset_id`).
-3. `--vary` with `--match` or `--slope` is an error (exact reproduction and
-   parametric mode don't variate).
-4. Filenames and FLAC metadata record the amount and the seed:
+1. Same preset + seed + vary -> bit-identical file.
+2. `--vary 0` or omitted -> the unvaried path (the audio RNG stream is
+   untouched; `sample_variation` is not called).
+3. `--vary` with `--match` or `--slope` is a CLI error even at 0
+   (the engine API rejects only vary > 0 there).
+4. Filenames and metadata record the amount and the seed:
    `..._vary30_seed7_...`, `Seed: 7, ..., Vary: 0.30` in `COMMENT`.
 
-Acceptance: 9/9 closed-loop PASS at vary 0.5 (3 seeds × white_dark /
-pink_classic_deep / brown_standard), renders pairwise-distinct (>1.0 dB
-band RMS, i.e. different masters by the deduper's criterion) — see
-VERIFICATION_REPORT.md.
+Acceptance (v4 run, not repeated on v5): 9/9 closed-loop PASS at vary 0.5
+(3 seeds x white_dark / pink_classic_deep / brown_standard), renders
+pairwise distinct masters by the deduper's criterion (same master =
+50 Hz-8 kHz band RMS <= 1.0 dB after removing the median offset AND
+|slope delta| <= 0.3 dB/oct) - see VERIFICATION_REPORT.md.
 
 ## Match mode
 
@@ -232,12 +390,21 @@ VERIFICATION_REPORT.md.
 python app.py --match <analysis.json> [--match-index N | --match-file <substring>]
 ```
 
-The JSON may be a single analyzer result or an array (select by index or
-filename substring; ambiguous selections error with a candidate list).
-The target is built from the file's 31 `third_octave_bands` (relative shape),
-`lufs_integrated` (absolute level; override with `--lufs`), and
-`stereo_correlation` (per-band). Bands below -90 dBFS are treated as
-ceilings, never chased (codec/noise floor).
+- The JSON may be one analyzer result or an array. Select by index or by a
+  case-insensitive substring of the entry's `file` basename (not both).
+  A multi-entry array with no selector, or an ambiguous substring, errors
+  with a candidate list; an out-of-range index shows the valid range.
+- The target is built from `spectral.third_octave_bands` (relative shape,
+  any number of bands), `loudness.lufs_integrated` (absolute level;
+  override with `--lufs`), `spectral.slope_db_per_octave` (required; the
+  slope gate) and `stereo_correlation` (broadband + low/mid/high; missing
+  keys default to 0.0). The per-band values drive the render; the broadband
+  value is only the verify gate.
+- Bands at or below -90 dBFS are ceilings, never chased (codec/noise floor).
+- Target name = the entry's `file` basename. The default seed hashes it, so
+  two entries with the same basename share a default seed. The default
+  output filename uses the noise family (`white_noise_...` unless
+  `--noise` is given), not the match name.
 
 ## Closed-loop verification
 
@@ -247,37 +414,65 @@ python app.py --verify --match analysis.json --match-index 3
 python app.py --verify --noise brown        # via the brown_standard alias
 ```
 
-Renders a 300 s test file, runs the external noise-analysis tool, and prints
-per-band deltas plus slope/LUFS/correlation deltas vs target. The analyzer
-is configured only through the `NOISE_ANALYSIS_PY` / `NOISE_ANALYSIS_SCRIPT`
-environment variables (there is no built-in path); rendering never needs
-it, and `--verify` without it exits 2 with a clear message. The tool is
-currently retired, so this path is exercised by unit tests with a stubbed
-analyzer.
+Renders a 300 s test file to `outputs/verify_<fingerprint>.flac` (relative
+to the cwd; not deleted), runs the external noise-analysis tool, and prints
+per-band deltas plus slope/LUFS/correlation deltas vs
+`engine.analysis_target`. `--duration` and `--output` are ignored. Without
+`--seed` it uses the fixed `VERIFY_SEED` = 424242, so `--verify --vary X`
+without a seed checks a different variation than a plain render.
 
-Acceptance: bands 50 Hz-8 kHz within +-1.5 dB (+-3 dB for 20-40 Hz and
-10-20 kHz), LUFS +-0.5, broadband rho +-0.1, per-band rho +-0.1 (a band
-whose target spectrum is entirely at or below the -90 dBFS floor is reported
-but not gated - its reading is noise), slope +-0.5 dB/oct. A check that
-cannot be made fails: fewer than half the target bands present in the
-measurement, or a correlation/slope target with no measured value.
+Analyzer: configured only through `NOISE_ANALYSIS_PY` and
+`NOISE_ANALYSIS_SCRIPT` (read when `match.py` is imported; both must be set
+and exist on disk). There is no built-in path. It is run as
+`[PY, SCRIPT, flac]` and must print JSON (a list -> first element).
+Rendering never needs it; `--verify` without it exits 2 before rendering.
+The tool is currently retired, so this path is exercised by unit tests with
+a stubbed analyzer.
 
-If bands are out of tolerance, up to two correction passes run
-automatically on a working copy of the store; a correction is written to
-`corrections.json` (keyed by a fingerprint of the target curve) only once a
-render confirms it brings the bands inside tolerance, so future renders of
-the same target pass first try and a non-converging correction never shapes
-production renders. A render that used a stored correction records it in
-the FLAC `COMMENT` (`Correction: <fingerprint>:<hash of deltas>`).
+Gates:
 
-Exit codes (`app.py`): 0 = rendered / verification PASS,
-1 = render failed / verification FAIL, 2 = invalid arguments or analyzer
-not configured.
+- **Bands (shape only).** One broadband offset is removed first: the median
+  delta over the 50 Hz-8 kHz bands above the floor (recomputed after
+  dropping bands that become floored once aligned). Then 50 Hz-8 kHz must be
+  within +-1.5 dB and every other band +-3 dB (20-40 Hz, 10-20 kHz). Bands
+  whose aligned target is at or below -90 dBFS are checked as ceilings
+  only: measured <= max(target, -130) + tolerance. Bands match on center
+  frequency (0.1 Hz). Fewer than half the target bands present -> FAIL.
+- **LUFS** +-0.5 (absolute level is gated only here).
+- **Broadband rho** +-0.1; **per-band rho** +-0.1 (without per-band targets,
+  each band is gated against the broadband target). A correlation band
+  whose aligned target spectrum is entirely at or below -90 dBFS - or that
+  contains no measured band - is reported but not gated.
+- **Slope** +-0.5 dB/oct, when the mode has a slope target (see Engine modes).
+- A correlation or slope target with no measured value fails.
+
+Corrections: if the bands fail, up to 2 correction passes run (at most 3
+renders) on a working copy of the store. New deltas (measured - target;
+floored bands correct only ceiling excess) add to any existing correction
+for that fingerprint, so corrections accumulate. Correction passes are
+skipped for varied renders, when fewer than half the bands were compared,
+and when the bands pass but LUFS/rho/slope fail. The working copy is
+written to `corrections.json` (whole file) only if the final render's bands
+pass - even if verification fails on LUFS, rho or slope - so a
+non-converging correction never shapes production renders. A render that
+used a stored correction records `Correction: <fingerprint>:<hash>` in
+`COMMENT` (hash = first 8 hex chars of SHA-256 over the deltas).
 
 Analyzer caveats: `rolloff_knee_hz` ~2096.8 Hz is a detection-grid artifact
 (derive knees from band curves); `noise_type` is `"unknown"` for most real
 files (ignore it); BS.1770 sums channel energies (stereo reads ~3 LU above
 mono - do not compensate).
+
+### Exit codes (`app.py`)
+
+- 0: rendered, verification PASS, `--list-presets`, or `--save-preset`.
+- 1: verification FAIL, `MemoryError`, or `OSError` (including a missing
+  `--match` file).
+- 2: `ValueError` (invalid arguments, bad duration, unknown preset,
+  malformed JSON), analyzer not configured, `--save-preset` without
+  `--match`, `--vary` with `--match`/`--slope`.
+- Uncaught (traceback, exit 1): the analyzer exiting non-zero, or a JSON
+  missing `loudness` / `spectral` / `third_octave_bands`.
 
 ## Usage
 
@@ -286,7 +481,6 @@ mono - do not compensate).
 ```bash
 python app.py                                  # 30 min pink (pink_textbook alias)
 python app.py --noise white                    # white_dark alias
-python app.py --noise brown --duration '2 hours'
 python app.py --noise brown --duration '2 hours 30 mins'   # parts are summed
 python app.py --preset pink_deep --seed 12345
 python app.py --preset brown_standard --vary 0.5 --seed 7   # seeded variation
@@ -295,22 +489,51 @@ python app.py --list-presets
 python app.py --slope -8 --plateau 100 --lowpass-knee 2000 --lowpass-order 4 \
     --band-boost 432:2.5:1 --correlation 0.3
 python app.py --match competitor.json --match-file "432hz" --lufs -14
-python app.py --verify --preset brown_standard
 ```
 
-The default output name records the seed
-(`<preset>_noise_<duration>[_vary<NN>]_seed<N>_optimized.flac`), so renders
-that differ only by seed never overwrite each other. Without `--seed` the
-seed is derived from the preset id (or match name / spec) and the duration.
+- Duration: one or more `<number> <unit>` parts, summed; units
+  `h/hr/hrs/hour/hours`, `m/min/mins/minute/minutes`,
+  `s/sec/secs/second/seconds` (e.g. `'90s'`, `'1.5 hours'`). CLI default
+  `'30 mins'`; 15 s minimum, 12 h maximum.
+- Default output name: `<name>_noise_<duration, spaces -> _>[_vary<NN>]_seed<N>_optimized.flac`
+  in the current directory, where `<name>` is the preset id in preset mode
+  and the noise family (`--noise`, default `white`) in match and spec mode.
+  The seed in the name keeps renders that differ only by seed apart.
+  `-o` sets the name/path (`.flac` is appended if missing).
 
 ### Web interface
 
 ```bash
-python web_app.py   # http://127.0.0.1:5000
+python web_app.py   # Flask dev server, http://127.0.0.1:5000 (FLASK_DEBUG=1 for debug)
 ```
 
-Noise-type cards are quick picks for the family aliases; the preset dropdown
-is the primary control, plus a stereo-correlation control.
+UI controls: White/Pink/Brown cards (the aliases; Pink selected at load),
+a preset dropdown grouped by family (picking one clears the card, and vice
+versa), a Variation slider 0-100 % (step 5, only with a preset), a stereo
+correlation slider -1..1 with an "Auto" checkbox (Auto = the preset's own
+targets; a manual value clears per-band targets), a duration slider
+1-720 min with 15 min/30 min/1 h/2 h/8 h buttons, and a seed field with a
+Random button. Progress streams over Server-Sent Events (falls back to
+polling); the download card shows `render_warning`. The page loads Tailwind
+and Google Fonts from CDNs.
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/` | GET | The UI |
+| `/presets` | GET | `{id: description}`; re-reads custom presets |
+| `/generate` | POST | JSON `preset`, `noise_type`, `duration` (min, 1-720), `seed`, `correlation` (null = Auto), `vary`; starts a render thread; 400 on bad input, 429 when 2 renders are already running |
+| `/progress/<task_id>` | GET | Task JSON (progress, status, filename, error, warning) |
+| `/progress-stream/<task_id>` | GET | SSE, one event every 0.5 s |
+| `/download/<filename>` | GET | Sends the file from `outputs/` (basename only) |
+| `/cleanup` | POST | Needs `X-Admin-Token` = `CLEANUP_TOKEN` env var (disabled if unset); deletes `outputs/` files and tasks older than 1 h |
+
+- No LUFS, match, spec, per-band correlation, verify or save-preset on the web.
+- A missing seed (empty or `'random'`) is **random**, not the CLI's
+  deterministic default.
+- Output: `outputs/<preset or family>_<N>min[_vary<NN>]_seed<seed>_<YYYYmmdd_HHMMSS>.flac`.
+- Tasks live in memory (lost on restart); finished tasks are reaped after
+  1 h on the next `/generate`. Render errors show only "Generation failed
+  unexpectedly"; the traceback goes to the server log.
 
 ### Programmatic
 
@@ -330,21 +553,33 @@ engine = BabyNoiseEngineOptimized(noise_type='brown', duration_str='30 mins')
 assert engine.preset_id == 'brown_standard'
 ```
 
+Constructor defaults: `noise_type='white'`, `duration_str='1 hour'`,
+`peak_limit_dbfs=-1.0`. `render_noise(...)` builds an engine and renders
+with the default filename; `main_optimized(...)` does the same but returns
+None instead of raising on invalid input.
+
 ## Tests
 
 ```bash
 .venv/Scripts/python -m unittest test_engine -v
 ```
 
-Covers SpectrumSpec gain-curve construction, chunk-seam continuity
-(sample-exact chunked vs one-shot), determinism (identical bytes per seed),
-noise-family → preset alias resolution (and TypeError for removed kwargs),
-correlation targeting (broadband/mono/wide/per-band/negative, legacy width
-mapping), match-mode JSON parsing (single object, array+index, substring,
-ambiguity errors), blend power preservation, correlation-calibration
-reporting, the verifier gates and correction lifecycle (stubbed analyzer),
-CLI exit codes, the file contract (seed in name and metadata, exact length,
-no partial files), duration parsing and the limiter's static gain.
+101 tests in 29 classes; file I/O goes to temp directories and the analyzer
+and correction store are stubbed. Covered: SpectrumSpec curves,
+`curve_from_bands` (round trip, floor caps, too few bands, corrections),
+the infrasonic high-pass, codec-floor ceilings, |H|^4 analyzer band
+weights, chunk-seam continuity, determinism (identical bytes per seed),
+noise-family aliases (and TypeError for removed kwargs), correlation
+targeting (broadband, mono, wide, per-band, negative per-band) and override
+semantics, blend power preservation, calibration reporting, band-curve and
+custom presets (LUFS clamp, save/load, id validation, refresh), the
+deduper criterion, `--vary` (incl. custom presets), `render_lufs_offset`
+composition, match JSON parsing, verifier gates and the correction
+lifecycle, the limiter, fades and minimum duration, the LUFS meter (hop
+count, non-48 kHz error), loudness reporting, duration parsing, the CLI
+exit codes and file contract (seed in name and metadata, exact length, no
+partial files). Web coverage is one request-validation test; routes,
+limits, download, cleanup and SSE are untested.
 
 The analyzer-driven dev scripts (`tune_presets.py`, `final_verification.py`,
 `vary_acceptance_run.py`, the `verify.py` wrapper) and `sub20_check.py` were
@@ -353,19 +588,30 @@ removed with the analyzer's retirement; they live on in git history
 
 ## Dependencies
 
-numpy, scipy, soundfile, flask, mutagen (optional; metadata only). No others.
+`requirements.txt`: numpy==2.4.1, scipy==1.17.0, soundfile==0.13.1,
+mutagen==1.47.0 (exact pins), flask>=2.3.0. These numpy/scipy versions need
+**Python >= 3.11** (the file's "3.9+" comment is stale); the venv runs
+3.14.2. mutagen is optional at runtime (metadata only). No other imports.
+
+`mine_presets.py` reads three analyzer JSONs from hard-coded paths in
+`C:\Users\alexa\Downloads\`, so it only runs on this machine.
+`--emit-presets` / `--emit-envelopes` print to stdout (paste the presets
+between the `# >>> mined presets` / `# <<< mined presets` markers in
+`presets.py`; redirect the envelopes into `envelopes.py`).
 
 ## Reproducibility
 
-- Seeds hashed with SHA-256 (cross-platform, PYTHONHASHSEED independent)
-- Same parameters + same seed = bit-identical output
-- The spectral shaper is pure numpy/scipy FFT math - fully deterministic
-- Bit-identity assumes the library versions pinned in `requirements.txt`
-  (numpy, scipy, soundfile, mutagen determine the RNG stream, FFT rounding
-  and FLAC bytes) and the same `corrections.json`. No wall-clock value is
-  written to the file.
-- Render versions (git tags `render-v3`, `render-v4`); the FLAC `ENCODER` tag
-  records the version ("AudioEngine v5.0"):
+- Same parameters + same seed = bit-identical file. This assumes the
+  `requirements.txt` pins (numpy, scipy, soundfile and mutagen determine
+  the RNG stream, FFT rounding and FLAC bytes), the same `corrections.json`,
+  and mutagen installed (tags are part of the bytes). No wall-clock value
+  is written into the file.
+- Default seeds are SHA-256-derived (cross-platform, PYTHONHASHSEED
+  independent); explicit seeds are used as given. Web renders get a random
+  seed unless one is typed.
+- The spectral shaper is pure numpy/scipy FFT math - fully deterministic.
+- Render versions (git tags `render-v3`, `render-v4`); the FLAC `ENCODER`
+  tag records the version ("AudioEngine v5.0"):
   - **v4 differs from v3 for the same seed**: infrasonic HP on band curves,
     run-local codec-floor caps, |H|^4 analyzer mirror, meter/fade fixes.
   - **v5 differs from v4 for the same seed**: power-preserving stereo blend
@@ -377,3 +623,16 @@ numpy, scipy, soundfile, flask, mutagen (optional; metadata only). No others.
     `corrections.json` was migrated analytically so the corrected presets
     keep their v4 band levels (within 0.01 dB by the engine's own model);
     v5 was not re-verified against the analyzer.
+
+## Known gaps
+
+- Web: the filename and UI show the raw requested seed, but the engine
+  masks it (`& 0x7FFFFFFF`), so negative or >= 2^31 seeds disagree with
+  the metadata.
+- Web: `/cleanup` deletes tasks older than 1 h whatever their status, so a
+  render running longer than an hour loses its task. Nothing deletes
+  `outputs/` files unless `CLEANUP_TOKEN` is set.
+- Web: `/download` serves any file in `outputs/`, including in-progress
+  `.part` files. The server is Flask's development server.
+- `presets_custom.json` and `outputs/*.flac.part` are not gitignored;
+  `.claude/settings.local.json` is committed.
